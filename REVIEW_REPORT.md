@@ -5,6 +5,28 @@ Baseline commit: `3196ae0`. Fix commits: `e535a6b`, `4efc112`, `c39b633`, `f5a85
 
 Measurement environment: Android 14 emulator (API 34, `google_apis`, x86_64, AVD `disconnect-test`, headless SwiftShader), Flutter 3.44.1 / Dart 3.12.1, Linux host. No physical phone or OEM ROM was available.
 
+> **Status note (2026-11-28):** This report's findings, code walkthrough, roadmap and limitations below describe the reviewed baseline, not the current tree. The follow-up findings below have since been implemented. Use the README and source for current behavior; the physical-device checklist remains necessary for OEM-specific validation.
+
+## Follow-up status (2026-11-28)
+
+| Follow-up finding | Current status |
+|---|---|
+| Native storage as the source of truth for selected apps, schedules and session state | Implemented. `SessionRepository` owns blocked apps, permitted apps, schedules and session state; Flutter preferences retain only onboarding and app-picker filters. Native status reads are nullable on channel failure rather than treating an error as an inactive session. |
+| Keep the schedule foreground service inactive outside blocking windows | Implemented. Boundary alarms reconcile service start/stop at window edges. Denied exact-alarm access is surfaced and uses an inexact fallback. |
+| Explain notification and accessibility status | Implemented. The blocking-health screen reports both statuses and distinguishes hidden notifications from blocking that cannot work without accessibility. |
+| Recover after expiry, deep sleep, reboot, and clock/time-zone changes | Implemented in the alarm, boot, screen-on and app-resume reconciliation paths. |
+| Avoid foreground-service timeout on expired/inactive boundaries | Boundary and boot recovery now clear expired sessions or arm the next schedule alarm directly; they start the service only when native state says blocking is active. Failed foreground promotion clears the saved session. |
+| Let users include launchable system apps in the picker | Implemented with a **Show system apps** filter; the picker remains limited to launchable apps. |
+| Add native regression coverage | Instrumentation cases cover expiry, reboot re-anchoring, overnight schedules, exact-alarm handling, exemptions, schedule cleanup and whole-device re-lock behavior. The test APK compiles locally; connected tests are configured in CI for API 28 and 35. They were not run on this host because no emulator/device was attached. |
+| Configure release signing and document foreground-service distribution requirements | Implemented for signing: release builds require external signing properties and never fall back to the debug key. README documents accessibility and `specialUse` service purposes for distribution; Play Console review/approval remains a publisher task. |
+| User-editable essential-app exemptions | Implemented through the home screen's always-allowed-app picker. Native enforcement merges those saved package names with runtime-resolved launcher, keyboard and dialer exemptions. |
+| Re-lock after accessibility-service process recovery | Implemented. On service connection, an unexpired whole-device session relocks immediately; screen-on broadcasts still handle the normal wake path. |
+| Exact-alarm and `specialUse` policy details | Verified against current Android guidance. Keep the current inexact fallback when exact-alarm access is denied; do not use `setAlarmClock()` for non-clock schedule boundaries. Play Console declaration and approval remain publisher tasks. |
+| Gentle five-minute pause with automatic resume | Implemented in native session state and the active-session UI, limited to four uses per local calendar day across sessions. Native state suppresses app blocking and whole-device re-locking while paused; boundary alarms resume or expire the session. Instrumentation tests compile locally; connected execution still requires an Android device/emulator. |
+| Physical-device event-rate and other-app jank benchmark | Still unverified. `adb devices` showed no attached device on 2026-11-28; no event-drop or jank percentage is claimed. |
+| Gentle/strict modes, UsageStats suggestions, local statistics, and Quick Settings tile | Not implemented; behavior, consent and data-retention decisions remain product scope rather than inferred requirements. |
+| Material UI migration and app/package naming | `material_ui` imports are in place. The existing Android application ID is intentionally preserved for upgrades and documented in the README. |
+
 ## Executive summary
 
 - **Most likely root cause of the system-wide lag:** the accessibility service was configured to receive every window change (including `TYPE_WINDOWS_CHANGED`), retrieve window content and interactive windows, and filter every hardware key event. It only needs the foreground package name. Android therefore did extra work for this app on every window and key event across the device.
@@ -12,9 +34,9 @@ Measurement environment: Android 14 emulator (API 34, `google_apis`, x86_64, AVD
 - **Also fixed:** a whole-device screen-on path started a foreground service from a broadcast without calling `startForeground()` on that path (Android 8+ background-start failure); the whole-device allowlist did not exempt Settings, IMEs, the phone/dialer, or the user's actual launcher; broad/unused permissions and an exported legacy activity were present.
 - **Measured on the emulator:** accessibility capabilities dropped from 9 to 0; event types from `TYPE_WINDOW_STATE_CHANGED + TYPE_WINDOWS_CHANGED` to only `TYPE_WINDOW_STATE_CHANGED`; process CPU over 120 s dropped from 0.24 CPU-seconds to 0 (`<0.01 CPU-s`); notification importance dropped from 4 (HIGH) to 2 (LOW), vibration/lights off, and the notification text stopped changing every second.
 - **Not proven:** the exact percentage reduction in accessibility events and the effect on another app's frame jank. The post-fix counter run was interrupted when the test host restarted, so those numbers are left as "not measured" rather than inferred.
-- **Top other findings:** duplicate Flutter/native session state; notification-permission denial not surfaced; daily schedule keeps a foreground service alive all day; Handler-based expiry does not fire during deep sleep; legacy `BlockingActivity` is dead code; the app picker hides preinstalled apps; tests and release signing are incomplete.
+- **Top other findings at the original baseline:** duplicate Flutter/native session state; notification-permission denial not surfaced; daily schedule keeps a foreground service alive all day; Handler-based expiry does not fire during deep sleep; legacy `BlockingActivity` is dead code; the app picker hides preinstalled apps; tests and release signing are incomplete. Follow-up status is listed above.
 
-## What the code actually does
+## Baseline implementation snapshot
 
 `main()` initializes the native MethodChannel, reads Flutter-side app/schedule/session preferences, asks the native layer for the authoritative active status, and restores a saved daily schedule if one exists (`lib/main.dart:8-58`). The timer form saves duration/scope and opens `ActiveLockScreen` (`lib/screens/timer_screen.dart:73-122`). The picker loads launchable apps without icons, then lazily fetches icons for at most 40 apps in batches (`lib/screens/app_selection_screen.dart:36-102`).
 
@@ -39,7 +61,7 @@ Measurement environment: Android 14 emulator (API 34, `google_apis`, x86_64, AVD
 | `QUICK_DEVELOPER_REFERENCE.md` lists the earlier file set and a 1-second blocking timer. | Historical; the banners point readers to `README.md` and this report. |
 | README says the release build has no network permission. | Verified in the release merged manifest: no `INTERNET`. The debug manifest does include `INTERNET` from Flutter's debug manifest. Release signing and store policy are still unverified. |
 
-## Findings
+## Findings at baseline
 
 | ID | Severity | Confidence | File:line | What is wrong | Why it matters | Fix | Status |
 |---|---|---|---|---|---|---|---|
@@ -102,7 +124,7 @@ The strongest explanation for the reported system-wide lag is **H1 + H2 + H3 + H
 
 Acceptance criteria from the brief: the **CPU-idle**, **no-per-second-notify** and **blocking-still-works** criteria are met on the emulator. The **≥90% event drop** and **no measurable jank** criteria are **not established** because the after-counter and frame-jank runs did not complete; the exact commands are in the test section.
 
-## Improvement roadmap
+## Original improvement roadmap
 
 | Priority | Improvement | Impact | Effort | Risk |
 |---|---|---|---|---|
@@ -156,7 +178,7 @@ adb shell dumpsys gfxinfo OTHER_APP
 
 For a controlled event-rate comparison, run 40 `SETTINGS` + Home cycles and read the debug counter's next 60-second log. The baseline produced 182 events in that interval; repeat the identical sequence on the fixed APK and on a physical phone.
 
-## Build and check evidence
+## Baseline build and check evidence
 
 Commands run on 2026-11-12:
 
@@ -168,7 +190,7 @@ Commands run on 2026-11-12:
 - `git diff --check` → no whitespace errors.
 - Build warning: Flutter reports that the app and the `installed_apps` / `shared_preferences_android` plugins apply the Kotlin Gradle Plugin and may fail in a future Flutter version; current build succeeds.
 
-## Known limitations and unverified items
+## Baseline limitations and unverified items
 
 - **No physical-device measurements.** Everything in the measurement table is from the Android 14 API 34 `google_apis` x86_64 emulator. A Xiaomi/Realme/Oppo/Vivo/Samsung battery or performance warning cannot be reproduced there.
 - **The post-fix event count and other-app jank percentage are not measured.** The counter run was interrupted by the test-host restart. The commands above reproduce them; do not treat the configuration change as a measured 90% event reduction.
