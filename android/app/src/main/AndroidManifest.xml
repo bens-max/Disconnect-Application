@@ -8,6 +8,10 @@
     <!-- Android 13+ runtime permission; requested by MainActivity. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Exact boundary alarms keep schedules and one-shot expiry reliable
+         after deep sleep. Android may require approval for exact alarms. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+
     <!-- Restore a session after reboot / app update. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
@@ -20,6 +24,7 @@
     -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission"
         tools:node="remove" />
     <uses-permission
         android:name="android.permission.REQUEST_DELETE_PACKAGES"
@@ -28,7 +33,10 @@
     <application
         android:label="Disconnect"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules">
         <!-- Main Activity -->
         <activity
             android:name=".MainActivity"
@@ -53,17 +61,8 @@
             </intent-filter>
         </activity>
 
-        <!--
-            Legacy blocking screen. The current blocker only redirects to the
-            launcher, so this activity is not launched by the app. Keep it
-            unexported so other apps cannot open it.
-        -->
-        <activity
-            android:name=".BlockingActivity"
-            android:exported="false"
-            android:launchMode="singleInstance"
-            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
-            android:excludeFromRecents="true" />
+        <!-- (Legacy full-screen blocking activity is intentionally removed; the
+             service now returns the user to the launcher.) -->
 
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
@@ -91,7 +90,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Maintains scheduled app blocking sessions" />
+                android:value="Maintains user-started and scheduled app-blocking sessions with an ongoing notification" />
         </service>
 
         <!-- Boot / update recovery -->
@@ -101,6 +100,16 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".BoundaryReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.DATE_CHANGED" />
             </intent-filter>
         </receiver>
     </application>
