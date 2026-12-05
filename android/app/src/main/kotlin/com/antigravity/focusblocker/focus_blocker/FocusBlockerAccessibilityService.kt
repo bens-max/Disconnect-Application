@@ -2,7 +2,10 @@ package com.antigravity.focusblocker.focus_blocker
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.BroadcastReceiver
+import android.database.ContentObserver
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.SharedPreferences
@@ -10,10 +13,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.telecom.TelecomManager
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.inputmethod.InputMethodManager
+import androidx.core.content.ContextCompat
+import java.util.Calendar
 
 /**
  * Detects when the user opens a blocked app and sends them back home (or
@@ -33,11 +39,12 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
     private var isBlockingActive = false
     private var wholeDeviceMode = false
     private var deviceLockRequested = false
-    private var dailyScheduleEnabled = false
-    private var dailyScheduleStart = 0
-    private var dailyScheduleEnd = 0
+    private var scheduledWindows: List<BlockingState.ScheduleEntry> = emptyList()
     private var blockEndElapsed = 0L
     private var blockEndWall = 0L
+    private var pauseUntilWall = 0L
+    private var pauseUntilElapsed = 0L
+    private val scheduleCalendar = Calendar.getInstance()
 
     private var lastPackage: String? = null
     private var lastPackageAt = 0L
@@ -89,43 +96,61 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
     // Launchers and the emergency dialer vary by OEM and by user choice. Resolve
     // them at runtime so whole-device mode cannot lock the user out of their own
     // home screen or the phone app.
-    private val homePackages: Set<String> by lazy {
+    private var allowedPackages: Set<String> = emptySet()
+
+    private val inputMethodObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            refreshAllowedPackages()
+        }
+    }
+    private val packageChangeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            refreshAllowedPackages()
+        }
+    }
+    private val defaultAppsChangeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            refreshAllowedPackages()
+        }
+    }
+    private var allowlistReceiversRegistered = false
+
+    private fun readHomePackages(): Set<String> =
         packageManager.queryIntentActivities(
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
             0,
         ).mapNotNull { it.activityInfo?.packageName }.toSet()
-    }
 
-    private val defaultDialerPackage: String? by lazy {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+    private fun refreshAllowedPackages() {
+        imePackages = readEnabledInputMethods()
+        val dialerPackage = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             (getSystemService(TELECOM_SERVICE) as? TelecomManager)?.defaultDialerPackage
         } else {
             null
         }
-    }
-
-    // Our own package is only reliable after the context is attached, so it is
-    // added lazily instead of being hard-coded in the list above.
-    private val alwaysAllowedPackages: Set<String> by lazy {
-        systemAllowedPackages +
-            packageName +
-            imePackages +
-            homePackages +
-            listOfNotNull(defaultDialerPackage)
+        allowedPackages = BlockingState.withUserPermittedApps(
+            sharedPreferences,
+            systemAllowedPackages +
+                packageName +
+                imePackages +
+                readHomePackages() +
+                listOfNotNull(dialerPackage),
+        )
     }
 
     private val preferenceListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when (key) {
                 BlockingState.PREF_BLOCKED_APPS,
+                BlockingState.PREF_PERMITTED_APPS,
                 BlockingState.PREF_IS_BLOCKING_ACTIVE,
                 BlockingState.PREF_WHOLE_DEVICE_MODE,
                 BlockingState.PREF_DEVICE_LOCK_REQUESTED,
-                BlockingState.PREF_DAILY_SCHEDULE_ENABLED,
-                BlockingState.PREF_DAILY_SCHEDULE_START,
-                BlockingState.PREF_DAILY_SCHEDULE_END,
+                BlockingState.PREF_SCHEDULES_JSON,
                 BlockingState.PREF_BLOCK_END_TIME,
-                BlockingState.PREF_BLOCK_END_ELAPSED -> updateBlockingData()
+                BlockingState.PREF_BLOCK_END_ELAPSED,
+                BlockingState.PREF_PAUSE_UNTIL_WALL,
+                BlockingState.PREF_PAUSE_UNTIL_ELAPSED -> updateBlockingData()
             }
         }
 
@@ -134,9 +159,43 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         instance = this
 
         sharedPreferences = getSharedPreferences(BlockingState.PREFS_NAME, MODE_PRIVATE)
+        BlockingState.migrateLegacySchedules(sharedPreferences)
         isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         sharedPreferences.registerOnSharedPreferenceChangeListener(preferenceListener)
-        imePackages = readEnabledInputMethods()
+        contentResolver.registerContentObserver(
+            Settings.Secure.getUriFor(Settings.Secure.ENABLED_INPUT_METHODS),
+            false,
+            inputMethodObserver,
+        )
+        contentResolver.registerContentObserver(
+            Settings.Secure.getUriFor(Settings.Secure.DEFAULT_INPUT_METHOD),
+            false,
+            inputMethodObserver,
+        )
+        val packageFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        ContextCompat.registerReceiver(
+            this,
+            packageChangeReceiver,
+            packageFilter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        val defaultAppsFilter = IntentFilter().apply {
+            addAction("android.telecom.action.DEFAULT_DIALER_CHANGED")
+            addAction("android.intent.action.ACTION_PREFERRED_ACTIVITY_CHANGED")
+        }
+        ContextCompat.registerReceiver(
+            this,
+            defaultAppsChangeReceiver,
+            defaultAppsFilter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        allowlistReceiversRegistered = true
+        refreshAllowedPackages()
 
         // typeWindowStateChanged is enough to see a new foreground app.
         // No content retrieval and no key-event filtering: both add work to
@@ -155,8 +214,8 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             debugHandler.postDelayed(debugLogRunnable, DEBUG_LOG_INTERVAL_MS)
         }
 
-        if (deviceLockRequested) {
-            clearDeviceLockRequest()
+        if (BlockingState.shouldRelockOnServiceConnected(sharedPreferences)) {
+            if (deviceLockRequested) clearDeviceLockRequest()
             lockScreen()
         }
     }
@@ -181,7 +240,7 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         lastPackage = eventPackage
         lastPackageAt = now
 
-        if (eventPackage == packageName || eventPackage in alwaysAllowedPackages) return
+        if (eventPackage == packageName || eventPackage in allowedPackages) return
         if (!isSessionActiveNow()) return
 
         if (wholeDeviceMode) {
@@ -200,30 +259,39 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         blockedApps = sharedPreferences
             .getStringSet(BlockingState.PREF_BLOCKED_APPS, emptySet())
             ?.toSet() ?: emptySet()
+        refreshAllowedPackages()
         isBlockingActive = sharedPreferences
             .getBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, false)
         wholeDeviceMode = sharedPreferences
             .getBoolean(BlockingState.PREF_WHOLE_DEVICE_MODE, false)
         deviceLockRequested = sharedPreferences
             .getBoolean(BlockingState.PREF_DEVICE_LOCK_REQUESTED, false)
-        dailyScheduleEnabled = sharedPreferences
-            .getBoolean(BlockingState.PREF_DAILY_SCHEDULE_ENABLED, false)
-        dailyScheduleStart = sharedPreferences
-            .getInt(BlockingState.PREF_DAILY_SCHEDULE_START, 0)
-        dailyScheduleEnd = sharedPreferences
-            .getInt(BlockingState.PREF_DAILY_SCHEDULE_END, 0)
+        scheduledWindows = BlockingState.readSchedules(sharedPreferences)
         blockEndElapsed = sharedPreferences
             .getLong(BlockingState.PREF_BLOCK_END_ELAPSED, 0L)
         blockEndWall = sharedPreferences
             .getLong(BlockingState.PREF_BLOCK_END_TIME, 0L)
+        pauseUntilWall = sharedPreferences
+            .getLong(BlockingState.PREF_PAUSE_UNTIL_WALL, 0L)
+        pauseUntilElapsed = sharedPreferences
+            .getLong(BlockingState.PREF_PAUSE_UNTIL_ELAPSED, 0L)
     }
 
     private fun isSessionActiveNow(): Boolean {
-        if (dailyScheduleEnabled) {
-            return BlockingState.isWithinDailyWindow(
-                BlockingState.currentMinutes(),
-                dailyScheduleStart,
-                dailyScheduleEnd,
+        if (BlockingState.pauseRemainingMillis(
+                pauseUntilWall = pauseUntilWall,
+                pauseUntilElapsed = pauseUntilElapsed,
+            ) > 0L
+        ) {
+            return false
+        }
+        if (scheduledWindows.isNotEmpty()) {
+            scheduleCalendar.timeInMillis = System.currentTimeMillis()
+            return BlockingState.isWithinSchedules(
+                scheduledWindows,
+                BlockingState.dartWeekday(scheduleCalendar.get(Calendar.DAY_OF_WEEK)),
+                scheduleCalendar.get(Calendar.HOUR_OF_DAY) * 60 +
+                    scheduleCalendar.get(Calendar.MINUTE),
             )
         }
         if (!isBlockingActive) return false
@@ -275,6 +343,11 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         if (isDebuggable) debugHandler.removeCallbacks(debugLogRunnable)
         if (::sharedPreferences.isInitialized) {
             sharedPreferences.unregisterOnSharedPreferenceChangeListener(preferenceListener)
+            contentResolver.unregisterContentObserver(inputMethodObserver)
+        }
+        if (allowlistReceiversRegistered) {
+            unregisterReceiver(packageChangeReceiver)
+            unregisterReceiver(defaultAppsChangeReceiver)
         }
         super.onDestroy()
     }

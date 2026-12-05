@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.AlarmManager
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
@@ -12,7 +13,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -42,32 +42,28 @@ class AppBlockingService : Service() {
         private const val TAG = "AppBlockingService"
         const val ACTION_START_BLOCKING = "com.antigravity.focusblocker.START_BLOCKING"
         const val ACTION_STOP_BLOCKING = "com.antigravity.focusblocker.STOP_BLOCKING"
-        const val ACTION_START_DAILY_SCHEDULE = "com.antigravity.focusblocker.START_DAILY_SCHEDULE"
-        private const val STALE_ELAPSED_TOLERANCE_MS = 5 * 60 * 1000L
+        const val ACTION_RECONCILE_BOUNDARY = "com.antigravity.focusblocker.RECONCILE_BOUNDARY"
     }
 
     override fun onCreate() {
         super.onCreate()
         sharedPreferences = getSharedPreferences(BlockingState.PREFS_NAME, MODE_PRIVATE)
+        BlockingState.migrateLegacySchedules(sharedPreferences)
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START_BLOCKING -> {
-                val blockedApps = intent.getStringArrayListExtra("blocked_apps") ?: emptyList()
-                val endTime = intent.getLongExtra("end_time", 0L)
-                startBlockingSession(blockedApps, endTime)
-            }
-            ACTION_START_DAILY_SCHEDULE -> {
-                val blockedApps = intent.getStringArrayListExtra("blocked_apps") ?: emptyList()
-                val startMinutes = intent.getIntExtra("start_minutes", 0)
-                val endMinutes = intent.getIntExtra("end_minutes", 0)
-                startDailySchedule(blockedApps, startMinutes, endMinutes)
-            }
+            ACTION_START_BLOCKING -> startBlockingSession()
             ACTION_STOP_BLOCKING -> {
                 stopBlockingSession()
                 return START_NOT_STICKY
+            }
+            ACTION_RECONCILE_BOUNDARY -> {
+                if (!promoteToForeground()) {
+                    return START_NOT_STICKY
+                }
+                reconcileBoundary()
             }
             else -> restoreBlockingSession()
         }
@@ -76,56 +72,34 @@ class AppBlockingService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startBlockingSession(blockedApps: List<String>, endTimeWall: Long) {
+    private fun startBlockingSession() {
         cancelScheduledWork()
+        cancelBoundaryAlarm()
+        if (!promoteToForeground()) return
         val nowWall = System.currentTimeMillis()
+        val endTimeWall = sharedPreferences.getLong(BlockingState.PREF_BLOCK_END_TIME, 0L)
         val remainingWall = endTimeWall - nowWall
-        if (remainingWall <= 0L) {
+        if (!sharedPreferences.getBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, false) ||
+            remainingWall <= 0L
+        ) {
             stopBlockingSession()
             return
         }
 
-        val endElapsed = SystemClock.elapsedRealtime() + remainingWall
+        val remaining = BlockingState.remainingSessionMillis(sharedPreferences)
+        if (remaining <= 0L) {
+            stopBlockingSession()
+            return
+        }
+        if (BlockingState.isPaused(sharedPreferences)) {
+            pauseOneShotSession()
+            return
+        }
         val wholeDevice = sharedPreferences.getBoolean(BlockingState.PREF_WHOLE_DEVICE_MODE, false)
 
-        sharedPreferences.edit().apply {
-            putStringSet(BlockingState.PREF_BLOCKED_APPS, blockedApps.toSet())
-            putLong(BlockingState.PREF_BLOCK_END_TIME, endTimeWall)
-            putLong(BlockingState.PREF_BLOCK_END_ELAPSED, endElapsed)
-            putBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, true)
-            putBoolean(BlockingState.PREF_DAILY_SCHEDULE_ENABLED, false)
-            remove(BlockingState.PREF_DAILY_SCHEDULE_START)
-            remove(BlockingState.PREF_DAILY_SCHEDULE_END)
-            putBoolean(BlockingState.PREF_DEVICE_LOCK_REQUESTED, false)
-            apply()
-        }
-
-        promoteToForeground()
         if (wholeDevice) registerScreenOnReceiver() else unregisterScreenOnReceiver()
-        scheduleCallback(remainingWall)
-    }
-
-    private fun startDailySchedule(
-        blockedApps: List<String>,
-        startMinutes: Int,
-        endMinutes: Int,
-    ) {
-        cancelScheduledWork()
-        sharedPreferences.edit().apply {
-            putStringSet(BlockingState.PREF_BLOCKED_APPS, blockedApps.toSet())
-            putInt(BlockingState.PREF_DAILY_SCHEDULE_START, startMinutes)
-            putInt(BlockingState.PREF_DAILY_SCHEDULE_END, endMinutes)
-            putBoolean(BlockingState.PREF_DAILY_SCHEDULE_ENABLED, true)
-            putBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, true)
-            putBoolean(BlockingState.PREF_WHOLE_DEVICE_MODE, false)
-            putBoolean(BlockingState.PREF_DEVICE_LOCK_REQUESTED, false)
-            remove(BlockingState.PREF_BLOCK_END_TIME)
-            remove(BlockingState.PREF_BLOCK_END_ELAPSED)
-            apply()
-        }
-        promoteToForeground()
-        unregisterScreenOnReceiver()
-        scheduleNextDailyBoundary()
+        scheduleCallback(remaining)
+        scheduleBoundaryAlarm(nowWall + remaining)
     }
 
     /**
@@ -133,29 +107,10 @@ class AppBlockingService : Service() {
      * reboot/package update.
      */
     private fun restoreBlockingSession() {
-        val dailyEnabled = sharedPreferences.getBoolean(
-            BlockingState.PREF_DAILY_SCHEDULE_ENABLED,
-            false,
-        )
-        if (dailyEnabled) {
-            promoteToForeground()
-            scheduleNextDailyBoundary()
+        if (!promoteToForeground()) return
+        if (BlockingState.hasSchedules(sharedPreferences)) {
+            reconcileScheduleBoundary()
             return
-        }
-
-        val wallEnd = sharedPreferences.getLong(BlockingState.PREF_BLOCK_END_TIME, 0L)
-        val wallRemaining = (wallEnd - System.currentTimeMillis()).coerceAtLeast(0L)
-        val remaining = BlockingState.remainingSessionMillis(sharedPreferences)
-
-        // A stale elapsed timestamp from before a reboot can be much larger than
-        // the wall-clock remaining time. Trust the wall clock in that case.
-        if (remaining > wallRemaining + STALE_ELAPSED_TOLERANCE_MS) {
-            sharedPreferences.edit()
-                .putLong(
-                    BlockingState.PREF_BLOCK_END_ELAPSED,
-                    SystemClock.elapsedRealtime() + wallRemaining,
-                )
-                .apply()
         }
 
         if (!sharedPreferences.getBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, false) ||
@@ -164,53 +119,33 @@ class AppBlockingService : Service() {
             stopBlockingSession()
             return
         }
+        if (BlockingState.isPaused(sharedPreferences)) {
+            pauseOneShotSession()
+            return
+        }
 
-        promoteToForeground()
         val wholeDevice = sharedPreferences.getBoolean(
             BlockingState.PREF_WHOLE_DEVICE_MODE,
             false,
         )
         if (wholeDevice) registerScreenOnReceiver() else unregisterScreenOnReceiver()
         scheduleCallback(BlockingState.remainingSessionMillis(sharedPreferences))
+        scheduleBoundaryAlarm(
+            System.currentTimeMillis() + BlockingState.remainingSessionMillis(sharedPreferences),
+        )
     }
 
     private fun stopBlockingSession() {
         cancelScheduledWork()
+        cancelBoundaryAlarm()
         unregisterScreenOnReceiver()
-
-        sharedPreferences.edit().apply {
-            putBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, false)
-            putStringSet(BlockingState.PREF_BLOCKED_APPS, emptySet())
-            remove(BlockingState.PREF_BLOCK_END_TIME)
-            remove(BlockingState.PREF_BLOCK_END_ELAPSED)
-            putBoolean(BlockingState.PREF_DAILY_SCHEDULE_ENABLED, false)
-            remove(BlockingState.PREF_DAILY_SCHEDULE_START)
-            remove(BlockingState.PREF_DAILY_SCHEDULE_END)
-            putBoolean(BlockingState.PREF_WHOLE_DEVICE_MODE, false)
-            putBoolean(BlockingState.PREF_DEVICE_LOCK_REQUESTED, false)
-            apply()
-        }
-
+        SessionRepository(this).stop()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun onBoundaryReached() {
-        if (sharedPreferences.getBoolean(BlockingState.PREF_DAILY_SCHEDULE_ENABLED, false)) {
-            // The window changed: the notification text and its countdown target
-            // change at each boundary, so update it once and arm the next one.
-            updateNotification()
-            scheduleNextDailyBoundary()
-            return
-        }
-
-        if (BlockingState.remainingSessionMillis(sharedPreferences) <= 0L) {
-            stopBlockingSession()
-        } else {
-            // Defensive: the callback fired slightly early (or the process was
-            // paused); re-arm for the actual remaining time.
-            scheduleCallback(BlockingState.remainingSessionMillis(sharedPreferences))
-        }
+        reconcileBoundary()
     }
 
     private fun scheduleCallback(delayMillis: Long) {
@@ -218,27 +153,124 @@ class AppBlockingService : Service() {
         handler.postDelayed(boundaryRunnable, delayMillis.coerceAtLeast(1L))
     }
 
-    private fun scheduleNextDailyBoundary() {
+    private fun scheduleNextDailyBoundary(isActive: Boolean) {
         val now = System.currentTimeMillis()
-        val start = sharedPreferences.getInt(BlockingState.PREF_DAILY_SCHEDULE_START, 0)
-        val end = sharedPreferences.getInt(BlockingState.PREF_DAILY_SCHEDULE_END, 0)
-        val boundary = BlockingState.nextDailyBoundary(now, start, end)
-        scheduleCallback((boundary - now).coerceAtLeast(1_000L))
+        val boundary = BlockingState.nextBlockingBoundary(sharedPreferences, now)
+        if (isActive) {
+            scheduleCallback((boundary - now).coerceAtLeast(1_000L))
+        } else {
+            cancelScheduledWork()
+        }
+        scheduleBoundaryAlarm(boundary)
     }
+
+    private fun reconcileScheduleBoundary() {
+        val now = System.currentTimeMillis()
+        val active = BlockingState.isBlockingNow(sharedPreferences, now)
+        if (active) {
+            if (!promoteToForeground()) return
+            updateNotification()
+        } else {
+            sharedPreferences.edit()
+                .putBoolean(BlockingState.PREF_NATIVE_SERVICE_ACTIVE, false)
+                .apply()
+        }
+        scheduleNextDailyBoundary(active)
+        if (!active) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun reconcileBoundary() {
+        if (BlockingState.hasSchedules(sharedPreferences)) {
+            reconcileScheduleBoundary()
+        } else if (!sharedPreferences.getBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, false) ||
+            BlockingState.remainingSessionMillis(sharedPreferences) <= 0L
+        ) {
+            stopBlockingSession()
+        } else if (BlockingState.isPaused(sharedPreferences)) {
+            pauseOneShotSession()
+        } else {
+            if (!promoteToForeground()) return
+            val remaining = BlockingState.remainingSessionMillis(sharedPreferences)
+            scheduleCallback(remaining)
+            scheduleBoundaryAlarm(System.currentTimeMillis() + remaining)
+        }
+    }
+
+    private fun pauseOneShotSession() {
+        cancelScheduledWork()
+        unregisterScreenOnReceiver()
+        sharedPreferences.edit()
+            .putBoolean(BlockingState.PREF_NATIVE_SERVICE_ACTIVE, false)
+            .apply()
+        val boundary = BlockingState.nextBlockingBoundary(sharedPreferences)
+        if (boundary > System.currentTimeMillis()) {
+            scheduleBoundaryAlarm(boundary)
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun scheduleBoundaryAlarm(boundaryMillis: Long) {
+        val alarmManager = getSystemService(ALARM_SERVICE) as AlarmManager
+        val pendingIntent = boundaryPendingIntent()
+        if (!BlockingState.canScheduleExactAlarms(alarmManager)) {
+            Log.w(TAG, "Exact alarm permission is not granted; using an inexact boundary alarm")
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                boundaryMillis,
+                pendingIntent,
+            )
+            return
+        }
+        try {
+            alarmManager.setExactAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                boundaryMillis,
+                pendingIntent,
+            )
+        } catch (_: SecurityException) {
+            Log.w(TAG, "Exact alarm permission was revoked; using an inexact boundary alarm")
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                boundaryMillis,
+                pendingIntent,
+            )
+        }
+    }
+
+    private fun cancelBoundaryAlarm() {
+        val alarmManager = getSystemService(ALARM_SERVICE) as AlarmManager
+        alarmManager.cancel(boundaryPendingIntent())
+    }
+
+    private fun boundaryPendingIntent(): PendingIntent =
+        BoundaryReceiver.reconciliationPendingIntent(this)
 
     private fun cancelScheduledWork() {
         handler.removeCallbacks(boundaryRunnable)
     }
 
-    private fun promoteToForeground() {
+    private fun promoteToForeground(): Boolean {
         try {
             startForeground(notificationId, buildNotification())
+            sharedPreferences.edit()
+                .putBoolean(BlockingState.PREF_NATIVE_SERVICE_ACTIVE, true)
+                .putLong(
+                    BlockingState.PREF_LAST_BLOCKING_TRANSITION,
+                    System.currentTimeMillis(),
+                )
+                .apply()
+            return true
         } catch (e: Exception) {
             // The manifest declares the specialUse foreground service type and
             // its permission, so this should not happen. Fail safely rather than
             // crashing the whole process.
             Log.e(TAG, "startForeground failed", e)
-            stopSelf()
+            stopBlockingSession()
+            return false
         }
     }
 
@@ -249,24 +281,16 @@ class AppBlockingService : Service() {
 
     private fun buildNotification(): Notification {
         val nowWall = System.currentTimeMillis()
-        val dailyEnabled = sharedPreferences.getBoolean(
-            BlockingState.PREF_DAILY_SCHEDULE_ENABLED,
-            false,
-        )
-
         val title: String
         val text: String
         val countdownTarget: Long
 
-        if (dailyEnabled) {
-            val start = sharedPreferences.getInt(BlockingState.PREF_DAILY_SCHEDULE_START, 0)
-            val end = sharedPreferences.getInt(BlockingState.PREF_DAILY_SCHEDULE_END, 0)
-            val active = BlockingState.isWithinDailyWindow(
-                BlockingState.currentMinutes(nowWall),
-                start,
-                end,
+        if (BlockingState.hasSchedules(sharedPreferences)) {
+            val active = BlockingState.isScheduleActive(sharedPreferences, nowWall)
+            countdownTarget = BlockingState.nextScheduleBoundary(
+                sharedPreferences,
+                nowWall,
             )
-            countdownTarget = BlockingState.nextDailyBoundary(nowWall, start, end)
             title = if (active) "Disconnect is blocking apps" else "Disconnect schedule"
             text =
                 if (active) {
