@@ -182,7 +182,8 @@ void main() {
             statusCalls++;
             return {
               'isActive': true,
-              'timeLeftMillis': boundary - DateTime.now().millisecondsSinceEpoch,
+              'timeLeftMillis':
+                  boundary - DateTime.now().millisecondsSinceEpoch,
               'endTimeMillis': boundary,
               'nextBoundaryMillis': boundary,
               'blockedApps': <String>['com.example.app'],
@@ -212,8 +213,100 @@ void main() {
     final initialCalls = statusCalls;
     await tester.pump(const Duration(seconds: 3));
 
-    expect(find.text('Daily schedule is blocking selected apps'), findsOneWidget);
+    expect(
+      find.text('Daily schedule is blocking selected apps'),
+      findsOneWidget,
+    );
     expect(statusCalls, initialCalls);
+  });
+
+  testWidgets('successful pause displays the updated daily chance count', (
+    WidgetTester tester,
+  ) async {
+    var isPaused = false;
+    const channel = MethodChannel('com.disconnect/native');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'getBlockingStatus') {
+            return {
+              'isActive': !isPaused,
+              'timeLeftMillis': isPaused ? 300000 : 3600000,
+              'endTimeMillis': DateTime.now()
+                  .add(const Duration(hours: 1))
+                  .millisecondsSinceEpoch,
+              'blockedApps': <String>['com.example.app'],
+              'wholeDevice': false,
+              'scheduleEnabled': false,
+              'isPaused': isPaused,
+              'pauseUsesRemaining': isPaused ? 3 : 4,
+              'schedules': <Map<String, dynamic>>[],
+              'permittedApps': <String>[],
+              'nativeServiceActive': true,
+              'lastTransitionMillis': 0,
+              'exactAlarmsAllowed': true,
+              'accessibilityConnected': true,
+              'notificationsEnabled': true,
+              'supportsWholeDeviceLock': true,
+            };
+          }
+          if (call.method == 'pauseBlocking') {
+            isPaused = true;
+            return true;
+          }
+          return true;
+        });
+
+    await tester.pumpWidget(const MaterialApp(home: ActiveLockScreen()));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.text('Pause blocking for 5 minutes'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('3 of 4 five-minute breaks left today'), findsOneWidget);
+    expect(
+      find.text('Paused for 5 minutes — 3 breaks left today.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('pause button is disabled when all daily chances are used', (
+    WidgetTester tester,
+  ) async {
+    const channel = MethodChannel('com.disconnect/native');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'getBlockingStatus') {
+            return {
+              'isActive': true,
+              'timeLeftMillis': 3600000,
+              'endTimeMillis': DateTime.now()
+                  .add(const Duration(hours: 1))
+                  .millisecondsSinceEpoch,
+              'blockedApps': <String>['com.example.app'],
+              'wholeDevice': false,
+              'scheduleEnabled': false,
+              'isPaused': false,
+              'pauseUsesRemaining': 0,
+              'schedules': <Map<String, dynamic>>[],
+              'permittedApps': <String>[],
+              'nativeServiceActive': true,
+              'lastTransitionMillis': 0,
+              'exactAlarmsAllowed': true,
+              'accessibilityConnected': true,
+              'notificationsEnabled': true,
+              'supportsWholeDeviceLock': true,
+            };
+          }
+          return true;
+        });
+
+    await tester.pumpWidget(const MaterialApp(home: ActiveLockScreen()));
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(find.text('0 of 4 five-minute breaks left today'), findsOneWidget);
+    final pauseButton = tester.widget<OutlinedButton>(
+      find.widgetWithText(OutlinedButton, 'No five-minute breaks left today'),
+    );
+    expect(pauseButton.onPressed, isNull);
   });
 
   test('app picker preferences round trip', () async {
