@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../services/native_service.dart';
 import '../services/storage_service.dart';
 import 'timer_screen.dart';
@@ -15,7 +15,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     with WidgetsBindingObserver {
   bool _accessibilityEnabled = false;
   bool _notificationsEnabled = true;
+  bool _batteryOptimizationIgnored = false;
+  bool _exactAlarmsAllowed = true;
   int _selectedAppCount = 0;
+  bool _nativeStatusAvailable = false;
 
   @override
   void initState() {
@@ -30,14 +33,25 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   }
 
   Future<void> _refresh() async {
-    final accessibility = await NativeService.isAccessibilityServiceEnabled();
-    final notifications = await NativeService.isNotificationEnabled();
-    final blockedApps = await StorageService().getBlockedApps();
+    final results = await Future.wait<Object?>([
+      NativeService.isAccessibilityServiceEnabled(),
+      NativeService.isNotificationEnabled(),
+      NativeService.isBatteryOptimizationIgnored(),
+      NativeService.getBlockingStatus(),
+    ]);
+    final status = results[3] as BlockingStatus?;
     if (!mounted) return;
     setState(() {
-      _accessibilityEnabled = accessibility;
-      _notificationsEnabled = notifications;
-      _selectedAppCount = blockedApps.length;
+      _accessibilityEnabled =
+          status?.accessibilityConnected ?? results[0] as bool;
+      _notificationsEnabled =
+          status?.notificationsEnabled ?? results[1] as bool;
+      _batteryOptimizationIgnored = results[2] as bool;
+      _nativeStatusAvailable = status != null;
+      if (status != null) {
+        _exactAlarmsAllowed = status.exactAlarmsAllowed;
+        _selectedAppCount = status.blockedApps.length;
+      }
     });
   }
 
@@ -82,9 +96,19 @@ class _OnboardingScreenState extends State<OnboardingScreen>
             ),
             const SizedBox(height: 20),
             _setupProgress(theme),
+            if (!_nativeStatusAvailable) ...[
+              const SizedBox(height: 10),
+              TextButton.icon(
+                onPressed: _refresh,
+                icon: const Icon(Icons.refresh),
+                label: const Text(
+                  'Native status is unavailable. Retry loading local settings.',
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
             Text(
-              'Step 1 of 3',
+              'Step 1 of 5',
               style: TextStyle(
                 color: theme.colorScheme.primary,
                 fontWeight: FontWeight.bold,
@@ -99,7 +123,8 @@ class _OnboardingScreenState extends State<OnboardingScreen>
               detail:
                   'Disconnect reads only the foreground app package name. It '
                   'does not read screen text, passwords, messages, app content, '
-                  'contacts, or location, and it does not send usage data anywhere.',
+                  'contacts, or location, and it does not send usage data anywhere. '
+                  'Blocking cannot work without this permission.',
               buttonLabel: _accessibilityEnabled
                   ? 'Review accessibility'
                   : 'Enable accessibility',
@@ -107,7 +132,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
             ),
             const SizedBox(height: 12),
             Text(
-              'Step 2 of 3',
+              'Step 2 of 5',
               style: TextStyle(
                 color: theme.colorScheme.primary,
                 fontWeight: FontWeight.bold,
@@ -131,7 +156,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
             ),
             const SizedBox(height: 12),
             Text(
-              'Step 3 of 3',
+              'Step 3 of 5',
               style: TextStyle(
                 color: theme.colorScheme.primary,
                 fontWeight: FontWeight.bold,
@@ -160,6 +185,49 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                 return true;
               },
             ),
+            const SizedBox(height: 12),
+            Text(
+              'Step 4 of 5',
+              style: TextStyle(
+                color: theme.colorScheme.primary,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 8),
+            _permissionCard(
+              icon: Icons.battery_saver_outlined,
+              title: 'Background battery access',
+              status: _batteryOptimizationIgnored
+                  ? 'Unrestricted'
+                  : 'May be optimized',
+              enabled: _batteryOptimizationIgnored,
+              detail:
+                  'Aggressive battery managers can stop or delay blocking, '
+                  'especially scheduled sessions. Review battery settings for '
+                  'your device manufacturer.',
+              buttonLabel: 'Review battery settings',
+              onPressed: NativeService.openBatteryOptimizationSettings,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Step 5 of 5',
+              style: TextStyle(
+                color: theme.colorScheme.primary,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 8),
+            _permissionCard(
+              icon: Icons.alarm,
+              title: 'Exact alarms',
+              status: _exactAlarmsAllowed ? 'Allowed' : 'Not allowed',
+              enabled: _exactAlarmsAllowed,
+              detail:
+                  'Exact alarms start and stop schedules at their boundaries '
+                  'after the device sleeps. Without access, Android may delay them.',
+              buttonLabel: 'Review alarm access',
+              onPressed: NativeService.openExactAlarmSettings,
+            ),
             const SizedBox(height: 24),
             ElevatedButton(
               onPressed: _accessibilityEnabled ? _finish : null,
@@ -180,8 +248,16 @@ class _OnboardingScreenState extends State<OnboardingScreen>
       _accessibilityEnabled,
       _notificationsEnabled,
       _selectedAppCount > 0,
+      _batteryOptimizationIgnored,
+      _exactAlarmsAllowed,
     ];
-    final titles = const ['Accessibility', 'Notifications', 'Blocked apps'];
+    final titles = const [
+      'Accessibility',
+      'Notifications',
+      'Apps',
+      'Battery',
+      'Alarms',
+    ];
     return Row(
       children: [
         for (var i = 0; i < completed.length; i++) ...[

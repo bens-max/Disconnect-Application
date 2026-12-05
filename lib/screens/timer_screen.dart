@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import '../services/storage_service.dart';
 import '../services/native_service.dart';
 import 'active_lock_screen.dart';
 import 'app_selection_screen.dart';
@@ -18,8 +17,7 @@ class TimerScreen extends StatefulWidget {
   State<TimerScreen> createState() => _TimerScreenState();
 }
 
-class _TimerScreenState extends State<TimerScreen> {
-  final StorageService _storageService = StorageService();
+class _TimerScreenState extends State<TimerScreen> with WidgetsBindingObserver {
   final _hoursController = TextEditingController();
   final _minutesController = TextEditingController();
   final _hoursFocusNode = FocusNode();
@@ -30,39 +28,44 @@ class _TimerScreenState extends State<TimerScreen> {
   int _selectedAppCount = 0;
   bool _isStarting = false;
   bool _hasActiveSession = false;
+  bool _hasDailySchedule = false;
+  bool _isBlockingNow = false;
+  bool _isNativeStatusKnown = false;
+  int _nextBoundaryMillis = 0;
+  String? _nativeStatusError;
 
   @override
   void initState() {
     super.initState();
-    _loadSelectedApps();
-    _loadActiveState();
+    WidgetsBinding.instance.addObserver(this);
+    _refreshNativeState();
   }
 
-  Future<void> _loadSelectedApps() async {
-    final status = await NativeService.getBlockingStatus();
-    final nativeApps = status.blockedApps;
-    final apps = nativeApps.isNotEmpty
-        ? nativeApps
-        : await _storageService.getBlockedApps();
-    if (nativeApps.isNotEmpty) {
-      await _storageService.saveBlockedApps(nativeApps);
-    }
-    if (mounted) {
-      setState(() {
-        _selectedAppCount = apps.length;
-      });
-    }
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshNativeState();
   }
 
-  Future<void> _loadActiveState() async {
+  Future<void> _refreshNativeState() async {
     final status = await NativeService.getBlockingStatus();
     if (!mounted) return;
-    setState(() => _hasActiveSession = status.isActive);
+    setState(() {
+      _isNativeStatusKnown = status != null;
+      _nativeStatusError = status == null
+          ? 'Native session status is unavailable. Retry before starting.'
+          : null;
+      if (status == null) return;
+      _selectedAppCount = status.blockedApps.length;
+      _hasDailySchedule = status.scheduleEnabled;
+      _hasActiveSession = status.sessionConfigured;
+      _isBlockingNow = status.isActive;
+      _nextBoundaryMillis = status.nextBoundaryMillis;
+    });
   }
 
-  Future<bool> _isBlockingCurrentlyActive() async {
+  Future<bool?> _isBlockingCurrentlyActive() async {
     final status = await NativeService.getBlockingStatus();
-    return status.isActive;
+    return status?.sessionConfigured;
   }
 
   Future<void> _chooseApps() async {
@@ -72,13 +75,31 @@ class _TimerScreenState extends State<TimerScreen> {
         builder: (_) => const AppSelectionScreen(returnSelection: true),
       ),
     );
-    if (changed == true) _loadSelectedApps();
+    if (changed == true) _refreshNativeState();
+  }
+
+  Future<void> _openCurrentSession() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => _hasDailySchedule
+            ? const ScheduleScreen()
+            : const ActiveLockScreen(),
+      ),
+    );
+    if (!mounted) return;
+    await _refreshNativeState();
   }
 
   Future<void> _disconnect() async {
     if (_isStarting) return;
     if (_timerType == _TimerType.daily) {
-      if (await _isBlockingCurrentlyActive()) {
+      final sessionConfigured = await _isBlockingCurrentlyActive();
+      if (sessionConfigured == null) {
+        _showMessage('Could not read the native session state. Try again.');
+        return;
+      }
+      if (sessionConfigured) {
         if (mounted) {
           setState(() => _hasActiveSession = true);
           _showMessage(
@@ -102,6 +123,7 @@ class _TimerScreenState extends State<TimerScreen> {
         context,
         MaterialPageRoute(builder: (_) => const ScheduleScreen()),
       );
+      if (mounted) await _refreshNativeState();
       return;
     }
 
@@ -117,7 +139,17 @@ class _TimerScreenState extends State<TimerScreen> {
       _showMessage('Enter a duration greater than zero.');
       return;
     }
-    if (await _isBlockingCurrentlyActive()) {
+    if (_scope == _BlockingScope.allApps &&
+        (hours > 12 || (hours == 12 && minutes > 0))) {
+      _showMessage('Whole-device sessions are limited to 12 hours.');
+      return;
+    }
+    final sessionConfigured = await _isBlockingCurrentlyActive();
+    if (sessionConfigured == null) {
+      _showMessage('Could not read the native session state. Try again.');
+      return;
+    }
+    if (sessionConfigured) {
       if (mounted) {
         setState(() => _hasActiveSession = true);
         _showMessage(
@@ -131,11 +163,37 @@ class _TimerScreenState extends State<TimerScreen> {
       return;
     }
 
+    if (!await NativeService.isAccessibilityServiceEnabled()) {
+      _showMessage(
+        'Enable Disconnect accessibility before starting; blocking will not '
+        'work while Android has disabled the service.',
+      );
+      await NativeService.openAccessibilitySettings();
+      return;
+    }
+
     setState(() => _isStarting = true);
-    await _storageService.clearDailySchedule();
-    await _storageService.clearSchedules();
-    await _storageService.saveWholeDeviceMode(_scope == _BlockingScope.allApps);
-    final blockedApps = await _storageService.getBlockedApps();
+    final status = await NativeService.getBlockingStatus();
+    if (status == null) {
+      if (mounted) setState(() => _isStarting = false);
+      _showMessage('Could not read selected apps from native storage.');
+      return;
+    }
+    final blockedApps = status.blockedApps;
+    if (_scope == _BlockingScope.allApps) {
+      if (!status.supportsWholeDeviceLock) {
+        if (mounted) setState(() => _isStarting = false);
+        _showMessage(
+          'Whole-device locking requires Android 9 (API 28) or newer.',
+        );
+        return;
+      }
+      final confirmed = await _confirmWholeDeviceSession(hours, minutes);
+      if (confirmed != true || !mounted) {
+        setState(() => _isStarting = false);
+        return;
+      }
+    }
     final endTime = DateTime.now().add(
       Duration(hours: hours, minutes: minutes),
     );
@@ -151,7 +209,9 @@ class _TimerScreenState extends State<TimerScreen> {
           'The blocking session could not be started.',
         );
       }
-      await _storageService.saveEndTime(endTime);
+      if (_scope == _BlockingScope.allApps) {
+        await NativeService.requestDeviceLock();
+      }
     } on NativeServiceException catch (error) {
       if (!mounted) return;
       setState(() => _isStarting = false);
@@ -172,8 +232,35 @@ class _TimerScreenState extends State<TimerScreen> {
     ).showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<bool?> _confirmWholeDeviceSession(int hours, int minutes) {
+    final duration = Duration(hours: hours, minutes: minutes);
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Confirm whole-device lock'),
+        content: Text(
+          'Disconnect will lock the screen for up to '
+          '${duration.inHours}h ${duration.inMinutes.remainder(60)}m. '
+          'Emergency calling and system controls remain available, but '
+          'device and OEM behavior can vary.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Confirm lock'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _hoursController.dispose();
     _minutesController.dispose();
     _hoursFocusNode.dispose();
@@ -199,15 +286,20 @@ class _TimerScreenState extends State<TimerScreen> {
         backgroundColor: Colors.transparent,
         actions: [
           IconButton(
-            tooltip: 'Permitted apps',
+            tooltip: 'Always-allowed apps',
             icon: const Icon(Icons.shield_outlined),
-            onPressed: () => Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) =>
-                    const AppSelectionScreen(permittedSelection: true),
-              ),
-            ),
+            onPressed: () async {
+              await Navigator.push<bool>(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => const AppSelectionScreen(
+                    returnSelection: true,
+                    permittedSelection: true,
+                  ),
+                ),
+              );
+              if (mounted) _refreshNativeState();
+            },
           ),
           IconButton(
             tooltip: 'Blocking health',
@@ -227,14 +319,36 @@ class _TimerScreenState extends State<TimerScreen> {
             children: [
               _buildWelcomeCard(theme),
               const SizedBox(height: 20),
+              if (_nativeStatusError != null) ...[
+                Card(
+                  child: ListTile(
+                    leading: const Icon(
+                      Icons.sync_problem,
+                      color: Colors.orange,
+                    ),
+                    title: Text(_nativeStatusError!),
+                    trailing: IconButton(
+                      tooltip: 'Retry native status',
+                      onPressed: _refreshNativeState,
+                      icon: const Icon(Icons.refresh),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+              ],
+              if (_hasDailySchedule) ...[
+                _buildScheduleStatus(theme),
+                const SizedBox(height: 16),
+              ],
               if (_hasActiveSession) ...[
                 OutlinedButton.icon(
-                  onPressed: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const ActiveLockScreen()),
-                  ),
+                  onPressed: _openCurrentSession,
                   icon: const Icon(Icons.timer_outlined),
-                  label: const Text('View remaining time'),
+                  label: Text(
+                    _hasDailySchedule
+                        ? 'Manage schedules'
+                        : 'View remaining time',
+                  ),
                   style: OutlinedButton.styleFrom(
                     minimumSize: const Size.fromHeight(52),
                     shape: RoundedRectangleBorder(
@@ -254,7 +368,8 @@ class _TimerScreenState extends State<TimerScreen> {
               _buildScopeSelector(theme),
               const SizedBox(height: 20),
               ElevatedButton.icon(
-                onPressed: _isStarting || _hasActiveSession
+                onPressed:
+                    _isStarting || _hasActiveSession || !_isNativeStatusKnown
                     ? null
                     : _disconnect,
                 icon: Icon(
@@ -282,6 +397,50 @@ class _TimerScreenState extends State<TimerScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildScheduleStatus(ThemeData theme) {
+    final boundary = DateTime.fromMillisecondsSinceEpoch(_nextBoundaryMillis);
+    final localizations = MaterialLocalizations.of(context);
+    final boundaryLabel =
+        '${localizations.formatMediumDate(boundary)} at '
+        '${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(boundary))}';
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.secondary.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: theme.colorScheme.secondary.withValues(alpha: 0.3),
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.event_repeat, color: Color(0xFF03DAC6), size: 28),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _isBlockingNow
+                      ? 'Schedule is blocking now'
+                      : 'Schedule enabled',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _isBlockingNow
+                      ? 'Current window ends $boundaryLabel'
+                      : 'Next block starts $boundaryLabel',
+                  style: const TextStyle(color: Colors.white70),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -547,6 +706,15 @@ class _TimerScreenState extends State<TimerScreen> {
               ? 'Choose installed apps to disconnect.'
               : '$_selectedAppCount app${_selectedAppCount == 1 ? '' : 's'} selected.',
         ),
+        if (_scope == _BlockingScope.selectedApps && _selectedAppCount > 0)
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: _chooseApps,
+              icon: const Icon(Icons.edit_outlined),
+              label: const Text('Edit selected apps'),
+            ),
+          ),
       ],
     );
   }
@@ -564,7 +732,10 @@ class _TimerScreenState extends State<TimerScreen> {
           ? null
           : () {
               setState(() => _scope = scope);
-              if (scope == _BlockingScope.selectedApps) _chooseApps();
+              if (scope == _BlockingScope.selectedApps &&
+                  _selectedAppCount == 0) {
+                _chooseApps();
+              }
             },
       borderRadius: BorderRadius.circular(18),
       child: AnimatedContainer(

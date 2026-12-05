@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:installed_apps/installed_apps.dart';
 import '../services/storage_service.dart';
 import '../services/native_service.dart';
@@ -15,6 +15,7 @@ enum _AppCategoryFilter {
   communication,
   everythingExceptEssentials,
   installed,
+  selected,
 }
 
 class AppSelectionScreen extends StatefulWidget {
@@ -35,6 +36,8 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
   final StorageService _storageService = StorageService();
   List<AppInfo> _installedApps = [];
   Set<String> _selectedPackages = {};
+  Set<String> _activeLockedPackages = {};
+  bool _activeBlockingSession = false;
   bool _isLoading = true;
   String? _loadError;
   String _searchQuery = '';
@@ -44,9 +47,11 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
   final TextEditingController _searchController = TextEditingController();
   _AppCategoryFilter _categoryFilter = _AppCategoryFilter.all;
   final Map<String, Uint8List?> _appIcons = {};
+  final Set<String> _loadingIcons = {};
   static List<AppInfo>? _appCache;
   static List<AppInfo>? _permittedAppCache;
   static DateTime? _appCacheTime;
+  static DateTime? _permittedAppCacheTime;
   static final Map<String, Uint8List?> _iconCache = {};
   static const _maxCachedIcons = 60;
   static const _appCacheLifetime = Duration(seconds: 30);
@@ -170,26 +175,50 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
   }
 
   Future<void> _loadData({bool forceRefresh = false}) async {
-    if (_appCache == null) {
+    final cachedApps = widget.permittedSelection
+        ? _permittedAppCache
+        : _appCache;
+    if (cachedApps == null) {
       setState(() => _isLoading = true);
     }
     try {
+      final cachedAt = widget.permittedSelection
+          ? _permittedAppCacheTime
+          : _appCacheTime;
       final cacheIsFresh =
-          _appCacheTime != null &&
-          DateTime.now().difference(_appCacheTime!) < _appCacheLifetime;
-      final appsFuture = widget.permittedSelection
-          ? (forceRefresh
-                ? (_permittedAppLoadFuture ??= _loadPermittedApps())
-                : (_permittedAppLoadFuture ??= _loadPermittedApps()))
-          : (!forceRefresh && cacheIsFresh
-                ? Future<List<AppInfo>>.value(_appCache!)
-                : (_appLoadFuture ??= _loadApps()));
+          cachedApps != null &&
+          cachedAt != null &&
+          DateTime.now().difference(cachedAt) < _appCacheLifetime;
+      final appsFuture = !forceRefresh && cacheIsFresh
+          ? Future<List<AppInfo>>.value(cachedApps)
+          : widget.permittedSelection
+          ? (_permittedAppLoadFuture ??= _loadPermittedApps())
+          : (_appLoadFuture ??= _loadApps());
       final selectedFuture = widget.permittedSelection
-          ? _storageService.getPermittedApps()
-          : _storageService.getBlockedApps();
+          ? NativeService.getPermittedApps().then((selected) {
+              if (selected == null) {
+                throw const NativeServiceException(
+                  'NATIVE_STATUS_UNAVAILABLE',
+                  'Could not load the saved permitted-app selection.',
+                );
+              }
+              return selected;
+            })
+          : NativeService.getBlockingStatus().then((status) {
+              if (status == null) {
+                throw const NativeServiceException(
+                  'NATIVE_STATUS_UNAVAILABLE',
+                  'Could not load the saved app selection.',
+                );
+              }
+              return status.blockedApps;
+            });
       final results = await Future.wait<Object>([appsFuture, selectedFuture]);
       final apps = results[0] as List<AppInfo>;
       final selected = results[1] as List<String>;
+      final activeStatus = !widget.permittedSelection
+          ? await NativeService.getBlockingStatus()
+          : null;
       if (!mounted) return;
       setState(() {
         if (widget.permittedSelection) {
@@ -204,26 +233,41 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
         _selectedPackages = selected
             .where(installedPackageNames.contains)
             .toSet();
+        if (activeStatus != null && activeStatus.isActive) {
+          _activeBlockingSession = true;
+          _activeLockedPackages = activeStatus.blockedApps
+              .where(installedPackageNames.contains)
+              .toSet();
+        } else {
+          _activeBlockingSession = false;
+          _activeLockedPackages = {};
+        }
         _isLoading = false;
         _loadError = null;
       });
       if (_selectedPackages.length != selected.length) {
-        if (widget.permittedSelection) {
-          await _storageService.savePermittedApps(_selectedPackages.toList());
-          await NativeService.savePermittedApps(_selectedPackages.toList());
-        } else {
-          await _storageService.saveBlockedApps(_selectedPackages.toList());
+        final saved = widget.permittedSelection
+            ? await NativeService.savePermittedApps(_selectedPackages.toList())
+            : await NativeService.saveBlockedApps(_selectedPackages.toList());
+        if (!saved) {
+          throw const NativeServiceException(
+            'APP_SELECTION_SAVE_FAILED',
+            'Could not synchronize the saved app selection.',
+          );
         }
       }
-      _loadIconsInBackground(apps.take(_maxCachedIcons).toList());
-    } catch (_) {
-      _appLoadFuture = null;
+    } catch (error) {
+      if (widget.permittedSelection) {
+        _permittedAppLoadFuture = null;
+      } else {
+        _appLoadFuture = null;
+      }
       if (!mounted) return;
       setState(() {
         _isLoading = false;
-        _loadError = _appCache == null
-            ? 'Could not load installed apps. Please try again.'
-            : null;
+        _loadError = error is NativeServiceException
+            ? error.message
+            : 'Could not load installed apps. Please try again.';
       });
     }
   }
@@ -252,6 +296,7 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
       );
       apps.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
       _permittedAppCache = apps;
+      _permittedAppCacheTime = DateTime.now();
       return apps;
     } finally {
       _permittedAppLoadFuture = null;
@@ -276,6 +321,7 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
         }),
       );
       for (final result in results) {
+        _iconCache.remove(result.key);
         _iconCache[result.key] = result.value;
         if (_iconCache.length > _maxCachedIcons) {
           _iconCache.remove(_iconCache.keys.first);
@@ -284,7 +330,11 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
       if (mounted) {
         setState(() {
           for (final result in results) {
+            _appIcons.remove(result.key);
             _appIcons[result.key] = result.value;
+            if (_appIcons.length > _maxCachedIcons) {
+              _appIcons.remove(_appIcons.keys.first);
+            }
           }
         });
       }
@@ -298,6 +348,27 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
           }
         }
       });
+    }
+  }
+
+  void _ensureIconLoaded(AppInfo app) {
+    final packageName = app.packageName;
+    if (_iconCache.containsKey(packageName)) {
+      final icon = _iconCache.remove(packageName);
+      _iconCache[packageName] = icon;
+      _appIcons.remove(packageName);
+      _appIcons[packageName] = icon;
+      if (_appIcons.length > _maxCachedIcons) {
+        _appIcons.remove(_appIcons.keys.first);
+      }
+      return;
+    }
+    if (_loadingIcons.add(packageName)) {
+      unawaited(
+        _loadIconsInBackground([
+          app,
+        ]).whenComplete(() => _loadingIcons.remove(packageName)),
+      );
     }
   }
 
@@ -339,6 +410,8 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
         return !app.isSystemApp && !_matchesPackage(app, _essentialPackages);
       case _AppCategoryFilter.installed:
         return !app.isSystemApp;
+      case _AppCategoryFilter.selected:
+        return _selectedPackages.contains(app.packageName);
     }
   }
 
@@ -360,6 +433,18 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
   }
 
   void _toggleSelection(String packageName) {
+    if (!widget.permittedSelection &&
+        _activeBlockingSession &&
+        _activeLockedPackages.contains(packageName)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'This app is already blocked and cannot be removed during the active session.',
+          ),
+        ),
+      );
+      return;
+    }
     setState(() {
       if (_selectedPackages.contains(packageName)) {
         _selectedPackages.remove(packageName);
@@ -455,6 +540,8 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
         return 'Everything except essentials';
       case _AppCategoryFilter.installed:
         return 'Installed apps';
+      case _AppCategoryFilter.selected:
+        return 'Selected';
     }
   }
 
@@ -464,24 +551,26 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
     final packageNames = _selectedPackages.toList();
     try {
       if (widget.permittedSelection) {
-        await _storageService.savePermittedApps(packageNames);
         final savedNative = await NativeService.savePermittedApps(packageNames);
         if (!savedNative) {
           throw Exception('Could not save permitted apps');
         }
       } else {
-        await _storageService.saveBlockedApps(packageNames);
         final savedNative = await NativeService.saveBlockedApps(packageNames);
         if (!savedNative) {
           throw Exception('Could not save blocked apps');
         }
       }
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
       setState(() => _isSaving = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Could not save app selection. Please try again.'),
+        SnackBar(
+          content: Text(
+            error is NativeServiceException
+                ? error.message
+                : 'Could not save app selection. Please try again.',
+          ),
         ),
       );
       return;
@@ -513,12 +602,12 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              widget.permittedSelection ? 'Permitted apps' : 'Select apps',
+              widget.permittedSelection ? 'Always-allowed apps' : 'Select apps',
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
             Text(
               widget.permittedSelection
-                  ? 'Keep launchers and communications accessible'
+                  ? 'These apps stay available in every blocking mode.'
                   : 'Choose what to disconnect',
               style: TextStyle(fontSize: 12, color: Colors.grey),
             ),
@@ -595,6 +684,17 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
                       ),
                     ),
                     const SizedBox(width: 8),
+                    ChoiceChip(
+                      label: const Text('Selected'),
+                      selected: _categoryFilter == _AppCategoryFilter.selected,
+                      onSelected: (_) {
+                        setState(
+                          () => _categoryFilter = _AppCategoryFilter.selected,
+                        );
+                        _savePickerPreferences();
+                      },
+                    ),
+                    const SizedBox(width: 8),
                     OutlinedButton.icon(
                       onPressed: _openFilterSheet,
                       icon: const Icon(Icons.tune, size: 18),
@@ -616,25 +716,39 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
                     ),
                     const Spacer(),
                     TextButton.icon(
-                      onPressed: _selectedPackages.isEmpty
-                          ? null
-                          : () {
-                              final removed = Set<String>.from(
-                                _selectedPackages,
-                              );
-                              setState(() => _selectedPackages.clear());
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: const Text('Cleared app selection'),
-                                  action: SnackBarAction(
-                                    label: 'Undo',
-                                    onPressed: () => setState(
-                                      () => _selectedPackages.addAll(removed),
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
+                      onPressed: () {
+                        final removable = _selectedPackages
+                            .where(
+                              (packageName) =>
+                                  !widget.permittedSelection &&
+                                      _activeBlockingSession &&
+                                      _activeLockedPackages.contains(
+                                        packageName,
+                                      )
+                                  ? false
+                                  : true,
+                            )
+                            .toSet();
+                        if (removable.isEmpty) return;
+                        setState(() {
+                          _selectedPackages.removeAll(removable);
+                        });
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              _activeBlockingSession
+                                  ? 'Cleared newly added apps; active apps stayed blocked'
+                                  : 'Cleared app selection',
+                            ),
+                            action: SnackBarAction(
+                              label: 'Undo',
+                              onPressed: () => setState(
+                                () => _selectedPackages.addAll(removable),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
                       icon: const Icon(Icons.remove_done, size: 18),
                       label: const Text('Clear'),
                     ),
@@ -685,9 +799,14 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
                     itemCount: _filteredApps.length,
                     itemBuilder: (context, index) {
                       final app = _filteredApps[index];
+                      _ensureIconLoaded(app);
                       final isSelected = _selectedPackages.contains(
                         app.packageName,
                       );
+                      final isActiveLocked =
+                          !widget.permittedSelection &&
+                          _activeBlockingSession &&
+                          _activeLockedPackages.contains(app.packageName);
                       return RepaintBoundary(
                         child: Container(
                           margin: const EdgeInsets.symmetric(
@@ -740,9 +859,11 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
                                 ),
                               ),
                               subtitle: Text(
-                                '${app.isSystemApp ? 'System app' : 'Installed app'}'
-                                ' • ${app.category.name}'
-                                '${app.isLaunchableApp ? ' • Launchable' : ' • Not launchable'}',
+                                isActiveLocked
+                                    ? 'Already blocked until this session or schedule ends'
+                                    : '${app.isSystemApp ? 'System app' : 'Installed app'}'
+                                          ' • ${app.category.name}'
+                                          '${app.isLaunchableApp ? ' • Launchable' : ' • Not launchable'}',
                                 style: const TextStyle(
                                   color: Colors.grey,
                                   fontSize: 12,
@@ -750,7 +871,13 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
                               ),
                               trailing: AnimatedSwitcher(
                                 duration: const Duration(milliseconds: 180),
-                                child: isSelected
+                                child: isActiveLocked
+                                    ? const Icon(
+                                        Icons.lock,
+                                        key: ValueKey('active_locked'),
+                                        color: Colors.redAccent,
+                                      )
+                                    : isSelected
                                     ? Icon(
                                         Icons.check_circle,
                                         key: const ValueKey('selected'),
@@ -788,7 +915,7 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
                   : const Icon(Icons.done),
               label: Text(
                 widget.permittedSelection
-                    ? 'Keep ${_selectedPackages.length} permitted app${_selectedPackages.length == 1 ? '' : 's'}'
+                    ? 'Always allow ${_selectedPackages.length} app${_selectedPackages.length == 1 ? '' : 's'}'
                     : 'Block ${_selectedPackages.length} app${_selectedPackages.length == 1 ? '' : 's'}',
               ),
             ),

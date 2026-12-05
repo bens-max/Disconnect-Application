@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../services/native_service.dart';
-import '../services/storage_service.dart';
 import '../utils/schedule.dart';
 
 class ScheduleScreen extends StatefulWidget {
@@ -11,12 +10,15 @@ class ScheduleScreen extends StatefulWidget {
 }
 
 class _ScheduleScreenState extends State<ScheduleScreen> {
-  final StorageService _storageService = StorageService();
   TimeOfDay _from = const TimeOfDay(hour: 9, minute: 0);
   TimeOfDay _to = const TimeOfDay(hour: 17, minute: 0);
   bool _isSaving = false;
   List<ScheduledWindow> _schedules = [];
+  int? _editingIndex;
   Set<int> _days = {1, 2, 3, 4, 5, 6, 7};
+  String? _loadError;
+  bool _isBlockingNow = false;
+  int _nextBoundaryMillis = 0;
 
   @override
   void initState() {
@@ -25,9 +27,20 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   }
 
   Future<void> _loadSchedules() async {
-    final schedules = await _storageService.getSchedules();
+    final status = await NativeService.getBlockingStatus();
     if (!mounted) return;
-    setState(() => _schedules = schedules);
+    if (status == null) {
+      setState(
+        () => _loadError = 'Could not load schedules from native storage.',
+      );
+      return;
+    }
+    setState(() {
+      _schedules = status.schedules;
+      _isBlockingNow = status.isActive;
+      _nextBoundaryMillis = status.nextBoundaryMillis;
+      _loadError = null;
+    });
   }
 
   int _minutes(TimeOfDay time) => time.hour * 60 + time.minute;
@@ -67,55 +80,87 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       return;
     }
 
-    setState(() => _isSaving = true);
-    final blockedApps = await _storageService.getBlockedApps();
+    final status = await NativeService.getBlockingStatus();
+    if (!mounted) return;
+    if (status == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not read the native session state.'),
+        ),
+      );
+      return;
+    }
+    final blockedApps = status.blockedApps;
     if (blockedApps.isEmpty) {
-      if (!mounted) return;
-      setState(() => _isSaving = false);
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Select at least one app first')),
       );
       return;
     }
-    final schedules = [
-      ..._schedules,
-      ScheduledWindow(
-        startMinutes: _minutes(_from),
-        endMinutes: _minutes(_to),
-        days: _days,
-      ),
-    ];
-    await _storageService.saveSchedules(schedules);
-    await _storageService.saveDailySchedule(
+    final editedIndex = _editingIndex;
+    final replacement = ScheduledWindow(
       startMinutes: _minutes(_from),
       endMinutes: _minutes(_to),
+      days: Set<int>.from(_days),
     );
-    await _storageService.saveWholeDeviceMode(false);
-    await _storageService.saveEndTime(null);
-
-    final success = await NativeService.startSchedules(
-      blockedApps,
-      schedules.map((schedule) => schedule.toJson()).toList(),
-    );
-    if (!mounted) return;
-    setState(() => _isSaving = false);
-    if (!success) {
-      await _storageService.clearDailySchedule();
-      await _storageService.clearSchedules();
-      await _storageService.saveWholeDeviceMode(false);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not start the daily schedule')),
-      );
-      return;
+    for (var index = 0; index < _schedules.length; index++) {
+      if (index != editedIndex && replacement.overlaps(_schedules[index])) {
+        final conflicting = _schedules[index];
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'This window overlaps ${_formatScheduleTime(conflicting.startMinutes)}–'
+              '${_formatScheduleTime(conflicting.endMinutes)} on '
+              '${_daysDescription(conflicting)}. Overnight windows also '
+              'overlap the following day.',
+            ),
+          ),
+        );
+        await _loadSchedules();
+        await _loadSchedules();
+        return;
+      }
     }
-    setState(() {
-      _schedules = schedules;
-      _isSaving = false;
-    });
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Schedule added')));
+
+    final schedules = List<ScheduledWindow>.from(_schedules);
+    if (editedIndex == null) {
+      schedules.add(replacement);
+    } else {
+      schedules[editedIndex] = replacement;
+    }
+    setState(() => _isSaving = true);
+    try {
+      final saved = await NativeService.startSchedules(
+        blockedApps,
+        schedules.map((schedule) => schedule.toJson()).toList(),
+      );
+      if (!saved) {
+        throw const NativeServiceException(
+          'SCHEDULE_SAVE_FAILED',
+          'Could not save the schedule.',
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _schedules = schedules;
+        _editingIndex = null;
+        _days = {1, 2, 3, 4, 5, 6, 7};
+        _isSaving = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            editedIndex == null ? 'Schedule added' : 'Schedule updated',
+          ),
+        ),
+      );
+    } on NativeServiceException catch (error) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
+    }
   }
 
   @override
@@ -131,6 +176,33 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (_loadError != null)
+              Card(
+                child: ListTile(
+                  title: Text(_loadError!),
+                  trailing: IconButton(
+                    tooltip: 'Retry',
+                    onPressed: _loadSchedules,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                ),
+              ),
+            if (_schedules.isNotEmpty && _nextBoundaryMillis > 0) ...[
+              Card(
+                child: ListTile(
+                  leading: Icon(
+                    _isBlockingNow ? Icons.block : Icons.event_available,
+                  ),
+                  title: Text(_isBlockingNow ? 'Blocking now' : 'Next block'),
+                  subtitle: Text(
+                    _isBlockingNow
+                        ? 'Current window ends ${_formatBoundary(_nextBoundaryMillis)}'
+                        : 'Starts ${_formatBoundary(_nextBoundaryMillis)}',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
             if (_schedules.isNotEmpty) ...[
               const Text(
                 'Your schedules',
@@ -140,8 +212,8 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
               ..._schedules.map(_buildSavedSchedule),
               const SizedBox(height: 24),
             ],
-            const Text(
-              'Add schedule',
+            Text(
+              _editingIndex == null ? 'Add schedule' : 'Edit schedule',
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 14),
@@ -181,13 +253,27 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.schedule),
-              label: const Text('Add schedule'),
+              label: Text(
+                _editingIndex == null ? 'Add schedule' : 'Save schedule',
+              ),
               style: ElevatedButton.styleFrom(
                 padding: const EdgeInsets.symmetric(vertical: 18),
                 backgroundColor: theme.colorScheme.primary,
                 foregroundColor: Colors.black,
               ),
             ),
+            if (_editingIndex != null) ...[
+              const SizedBox(height: 8),
+              TextButton(
+                onPressed: _isSaving
+                    ? null
+                    : () => setState(() {
+                        _editingIndex = null;
+                        _days = {1, 2, 3, 4, 5, 6, 7};
+                      }),
+                child: const Text('Cancel edit'),
+              ),
+            ],
           ],
         ),
       ),
@@ -227,8 +313,13 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
             ),
           ),
           IconButton(
+            tooltip: 'Edit schedule',
+            onPressed: _isSaving ? null : () => _editSchedule(schedule),
+            icon: const Icon(Icons.edit_outlined),
+          ),
+          IconButton(
             tooltip: 'Delete schedule',
-            onPressed: () => _deleteSchedule(schedule),
+            onPressed: _isSaving ? null : () => _deleteSchedule(schedule),
             icon: const Icon(Icons.delete_outline),
           ),
         ],
@@ -241,22 +332,82 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     return time.format(context);
   }
 
+  String _formatBoundary(int millis) {
+    final boundary = DateTime.fromMillisecondsSinceEpoch(millis);
+    final localizations = MaterialLocalizations.of(context);
+    return '${localizations.formatMediumDate(boundary)} at '
+        '${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(boundary))}';
+  }
+
   Future<void> _deleteSchedule(ScheduledWindow schedule) async {
-    final schedules = _schedules
-        .where((item) => item.encode() != schedule.encode())
-        .toList();
-    setState(() => _schedules = schedules);
-    await _storageService.saveSchedules(schedules);
-    if (schedules.isEmpty) {
-      await _storageService.clearDailySchedule();
-      await NativeService.stopBlocking();
-    } else {
-      final blockedApps = await _storageService.getBlockedApps();
-      await NativeService.startSchedules(
-        blockedApps,
-        schedules.map((item) => item.toJson()).toList(),
+    final status = await NativeService.getBlockingStatus();
+    if (!mounted) return;
+    if (status == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not read the native session state.')),
       );
+      return;
     }
+    final schedules = List<ScheduledWindow>.from(_schedules);
+    final index = schedules.indexOf(schedule);
+    if (index < 0) return;
+    schedules.removeAt(index);
+    setState(() => _isSaving = true);
+    try {
+      if (schedules.isEmpty) {
+        if (!await NativeService.stopBlocking()) {
+          throw const NativeServiceException(
+            'SCHEDULE_REMOVE_FAILED',
+            'Could not remove the last schedule.',
+          );
+        }
+      } else if (!await NativeService.startSchedules(
+        status.blockedApps,
+        schedules.map((item) => item.toJson()).toList(),
+      )) {
+        throw const NativeServiceException(
+          'SCHEDULE_SAVE_FAILED',
+          'Could not update the schedules.',
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _schedules = schedules;
+        _isSaving = false;
+        if (_editingIndex == index) _editingIndex = null;
+        if (_editingIndex != null && _editingIndex! > index) {
+          _editingIndex = _editingIndex! - 1;
+        }
+      });
+      await _loadSchedules();
+      await _loadSchedules();
+    } on NativeServiceException catch (error) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
+    }
+  }
+
+  void _editSchedule(ScheduledWindow schedule) {
+    setState(() {
+      _editingIndex = _schedules.indexOf(schedule);
+      _from = TimeOfDay(
+        hour: schedule.startMinutes ~/ 60,
+        minute: schedule.startMinutes % 60,
+      );
+      _to = TimeOfDay(
+        hour: schedule.endMinutes ~/ 60,
+        minute: schedule.endMinutes % 60,
+      );
+      _days = Set<int>.from(schedule.days);
+    });
+  }
+
+  String _daysDescription(ScheduledWindow schedule) {
+    const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    return schedule.days.map((day) => names[day - 1]).join(', ');
   }
 
   Widget _buildTimeTile(String label, TimeOfDay time, bool isFrom) {

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'screens/timer_screen.dart';
 import 'screens/active_lock_screen.dart';
 import 'services/storage_service.dart';
@@ -12,32 +12,18 @@ void main() async {
 
   final storageService = StorageService();
   final onboardingComplete = await storageService.isOnboardingComplete();
-  final nativeStatus = await NativeService.getBlockingStatus();
 
-  var isLockActive = nativeStatus.isActive;
-  if (nativeStatus.blockedApps.isNotEmpty) {
-    await storageService.saveBlockedApps(nativeStatus.blockedApps);
-  } else if (!isLockActive) {
-    await storageService.saveEndTime(null);
-    await storageService.saveWholeDeviceMode(false);
-  }
-
-  runApp(
-    FocusBlockerApp(
-      isLockActive: isLockActive,
-      onboardingComplete: onboardingComplete,
-    ),
-  );
+  runApp(FocusBlockerApp(onboardingComplete: onboardingComplete));
 }
 
 class FocusBlockerApp extends StatelessWidget {
-  final bool isLockActive;
   final bool onboardingComplete;
+  final BlockingStatus? initialStatus;
 
   const FocusBlockerApp({
     super.key,
-    required this.isLockActive,
     this.onboardingComplete = true,
+    this.initialStatus,
   });
 
   @override
@@ -45,6 +31,10 @@ class FocusBlockerApp extends StatelessWidget {
     return MaterialApp(
       title: 'Disconnect',
       debugShowCheckedModeBanner: false,
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      supportedLocales: kMaterialSupportedLanguages
+          .map(Locale.new)
+          .toList(growable: false),
       theme: ThemeData(
         brightness: Brightness.dark,
         primaryColor: const Color(0xFFBB86FC),
@@ -93,9 +83,92 @@ class FocusBlockerApp extends StatelessWidget {
       ),
       home: !onboardingComplete
           ? const OnboardingScreen()
-          : isLockActive
-          ? const ActiveLockScreen()
-          : const TimerScreen(),
+          : SessionGate(initialStatus: initialStatus),
     );
+  }
+}
+
+class SessionGate extends StatefulWidget {
+  final BlockingStatus? initialStatus;
+
+  const SessionGate({super.key, this.initialStatus});
+
+  @override
+  State<SessionGate> createState() => _SessionGateState();
+}
+
+class _SessionGateState extends State<SessionGate> with WidgetsBindingObserver {
+  BlockingStatus? _status;
+  bool _loading = true;
+  bool _refreshing = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _status = widget.initialStatus;
+    WidgetsBinding.instance.addObserver(this);
+    _refresh();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refresh();
+  }
+
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    _refreshing = true;
+    final status = await NativeService.getBlockingStatus();
+    if (!mounted) {
+      _refreshing = false;
+      return;
+    }
+    setState(() {
+      _loading = false;
+      if (status == null) {
+        _error = 'Could not read the native blocking state.';
+      } else {
+        _status = status;
+        _error = null;
+      }
+    });
+    _refreshing = false;
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final status = _status;
+    if (status == null) {
+      return Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  _error ??
+                      (_loading
+                          ? 'Loading session…'
+                          : 'Session state unavailable'),
+                ),
+                const SizedBox(height: 16),
+                FilledButton(onPressed: _refresh, child: const Text('Retry')),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    return status.sessionConfigured
+        ? const ActiveLockScreen()
+        : const TimerScreen();
   }
 }

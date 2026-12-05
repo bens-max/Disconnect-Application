@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../services/native_service.dart';
 
 class BlockingHealthScreen extends StatefulWidget {
@@ -14,7 +14,9 @@ class _BlockingHealthScreenState extends State<BlockingHealthScreen>
   bool _accessibility = false;
   bool _notifications = true;
   bool _batteryIgnored = false;
-  BlockingStatus _status = BlockingStatus.empty();
+  bool _exactAlarmsAllowed = true;
+  BlockingStatus? _status;
+  String? _statusError;
 
   @override
   void initState() {
@@ -29,18 +31,23 @@ class _BlockingHealthScreenState extends State<BlockingHealthScreen>
   }
 
   Future<void> _refresh() async {
-    final results = await Future.wait<Object>([
+    final results = await Future.wait<Object?>([
       NativeService.isAccessibilityServiceEnabled(),
       NativeService.isNotificationEnabled(),
       NativeService.isBatteryOptimizationIgnored(),
       NativeService.getBlockingStatus(),
     ]);
+    final status = results[3] as BlockingStatus?;
     if (!mounted) return;
     setState(() {
-      _accessibility = results[0] as bool;
-      _notifications = results[1] as bool;
+      _accessibility = status?.accessibilityConnected ?? results[0] as bool;
+      _notifications = status?.notificationsEnabled ?? results[1] as bool;
       _batteryIgnored = results[2] as bool;
-      _status = results[3] as BlockingStatus;
+      _status = status;
+      _statusError = status == null
+          ? 'Native blocking status is unavailable.'
+          : null;
+      _exactAlarmsAllowed = status?.exactAlarmsAllowed ?? false;
       _loading = false;
     });
   }
@@ -53,25 +60,38 @@ class _BlockingHealthScreenState extends State<BlockingHealthScreen>
 
   @override
   Widget build(BuildContext context) {
+    final status = _status;
     final blockingActive =
-        _accessibility && _status.nativeServiceActive && _status.isActive;
+        status != null &&
+        _accessibility &&
+        status.nativeServiceActive &&
+        status.isActive;
     final partiallyProtected =
-        _accessibility && _status.nativeServiceActive && !_status.isActive;
-    final overallTitle = blockingActive
+        status != null &&
+        _accessibility &&
+        status.nativeServiceActive &&
+        !status.isActive;
+    final overallTitle = status == null
+        ? 'Status unavailable'
+        : blockingActive
         ? 'Protected'
         : (partiallyProtected ? 'Limited' : 'Not blocking');
-    final overallColor = blockingActive
+    final overallColor = status == null
+        ? Colors.orange
+        : blockingActive
         ? const Color(0xFF03DAC6)
         : (partiallyProtected ? Colors.orange : Colors.grey);
-    final overallDetail = blockingActive
+    final overallDetail = status == null
+        ? (_statusError ?? 'Retry to read native state.')
+        : blockingActive
         ? 'Your blocking session is active.'
         : (partiallyProtected
               ? 'Blocking is limited; native service is running but no active session is detected.'
               : 'Enable the required settings and start a session.');
-    final transition = _status.lastTransitionMillis == 0
+    final transition = status == null || status.lastTransitionMillis == 0
         ? 'No transition recorded'
         : _formatTimestamp(
-            DateTime.fromMillisecondsSinceEpoch(_status.lastTransitionMillis),
+            DateTime.fromMillisecondsSinceEpoch(status.lastTransitionMillis),
           );
     return Scaffold(
       appBar: AppBar(
@@ -145,10 +165,12 @@ class _BlockingHealthScreenState extends State<BlockingHealthScreen>
                   ),
                   _healthRow(
                     'Native session',
-                    _status.nativeServiceActive
-                        ? (_status.isActive ? 'Active' : 'Running idle')
+                    status == null
+                        ? 'Unknown'
+                        : status.nativeServiceActive
+                        ? (status.isActive ? 'Active' : 'Running idle')
                         : 'Inactive',
-                    _status.nativeServiceActive,
+                    status?.nativeServiceActive ?? false,
                   ),
                   _healthRow(
                     'Notifications',
@@ -171,15 +193,28 @@ class _BlockingHealthScreenState extends State<BlockingHealthScreen>
                     actionLabel: 'Review settings',
                   ),
                   _healthRow(
+                    'Exact alarms',
+                    status == null
+                        ? 'Unknown'
+                        : _exactAlarmsAllowed
+                        ? 'Allowed'
+                        : 'Not allowed — schedules may be delayed',
+                    status != null && _exactAlarmsAllowed,
+                    onAction: NativeService.openExactAlarmSettings,
+                    actionLabel: 'Review access',
+                  ),
+                  _healthRow(
                     'Last successful blocking transition',
                     transition,
                     transition != 'No transition recorded',
                   ),
                   const SizedBox(height: 12),
                   const Text(
-                    'Blocking does not depend on notifications. If notifications '
-                    'are denied, the native session can still keep the timer and '
-                    'block selected apps.',
+                    'Accessibility is required for app blocking. Notifications '
+                    'are recommended so Android can show the session status. '
+                    'Exact alarms improve schedule accuracy after deep sleep. '
+                    'Aggressive OEM battery managers may still delay or stop '
+                    'background work.',
                     style: TextStyle(color: Colors.white70, height: 1.4),
                   ),
                 ],

@@ -1,6 +1,5 @@
 import 'dart:async';
-import 'package:flutter/material.dart';
-import '../services/storage_service.dart';
+import 'package:material_ui/material_ui.dart';
 import '../services/native_service.dart';
 import '../utils/schedule.dart';
 import 'timer_screen.dart';
@@ -15,11 +14,9 @@ class ActiveLockScreen extends StatefulWidget {
 
 class _ActiveLockScreenState extends State<ActiveLockScreen>
     with WidgetsBindingObserver {
-  final StorageService _storageService = StorageService();
   final ValueNotifier<Duration> _timeLeft = ValueNotifier(Duration.zero);
 
   Timer? _timer;
-  ScheduleWindow? _schedule;
   List<ScheduledWindow> _schedules = [];
   bool _accessibilityEnabled = false;
   String _statusMessage = 'Initializing...';
@@ -27,6 +24,10 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
   BuildContext? _permissionDialogContext;
   bool _nativeBlockingStarted = false;
   bool _showEmergencyExit = false;
+  bool _isPaused = false;
+  bool _isBlockingActive = false;
+  bool _sessionConfigured = false;
+  int _pauseUsesRemaining = 4;
   int _blockedAppCount = 0;
   bool _wholeDeviceBlocking = false;
 
@@ -38,10 +39,42 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
   }
 
   Future<void> _bootstrap() async {
-    _blockedAppCount = (await _storageService.getBlockedApps()).length;
-    _wholeDeviceBlocking = await _storageService.getWholeDeviceMode();
+    final status = await NativeService.getBlockingStatus();
+    if (status == null) {
+      _setStatus(
+        'Could not read the native session state. Retry from the app.',
+      );
+      return;
+    }
+    _updateNativeConfiguration(status);
     await _checkPermissions();
     await _startCountdown();
+  }
+
+  void _updateNativeConfiguration(BlockingStatus status) {
+    final changed =
+        _blockedAppCount != status.blockedApps.length ||
+        _wholeDeviceBlocking != status.wholeDevice ||
+        _schedules.length != status.schedules.length ||
+        _isPaused != status.isPaused ||
+        _isBlockingActive != status.isActive ||
+        _sessionConfigured != status.sessionConfigured ||
+        _pauseUsesRemaining != status.pauseUsesRemaining;
+    void update() {
+      _blockedAppCount = status.blockedApps.length;
+      _wholeDeviceBlocking = status.wholeDevice;
+      _schedules = status.schedules;
+      _isPaused = status.isPaused;
+      _isBlockingActive = status.isActive;
+      _sessionConfigured = status.sessionConfigured;
+      _pauseUsesRemaining = status.pauseUsesRemaining;
+    }
+
+    if (mounted && changed) {
+      setState(update);
+    } else {
+      update();
+    }
   }
 
   @override
@@ -142,98 +175,28 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
   }
 
   Future<bool> _startNativeBlocking() async {
-    final blockedApps = await _storageService.getBlockedApps();
-    final wholeDevice = await _storageService.getWholeDeviceMode();
-    final schedule = await _storageService.getDailySchedule();
-    final schedules = await _storageService.getSchedules();
-    final endTime = await _storageService.getEndTime();
-
-    // Native state is authoritative. Avoid restarting an existing session
-    // merely because Flutter preferences are stale or missing.
-    try {
-      final nativeStatus = await NativeService.getBlockingStatus();
-      if (nativeStatus.isActive) {
-        _setStatus(
-          'Blocking active for ${nativeStatus.blockedApps.length} app(s)',
-        );
-        return true;
-      }
-    } on NativeServiceException catch (error) {
-      _setStatus(error.message);
+    final status = await NativeService.getBlockingStatus();
+    if (!mounted || status == null) {
+      _setStatus('Could not read the native session state.');
       return false;
     }
-
-    if (schedules.isNotEmpty) {
-      if (blockedApps.isEmpty) return false;
-      final success = await NativeService.startSchedules(
-        blockedApps,
-        schedules.map((item) => item.toJson()).toList(),
-      );
-      _setStatus(success ? 'Schedules active' : 'Failed to activate schedules');
-      return success;
-    }
-
-    if (schedule != null) {
-      if (blockedApps.isEmpty) {
-        _setStatus('Daily schedule has no apps selected');
-        _nativeBlockingStarted = false;
-        return false;
-      }
-      final window = ScheduleWindow(
-        startMinutes: schedule.startMinutes,
-        endMinutes: schedule.endMinutes,
-      );
-      if (!window.isValid) {
-        await _storageService.clearDailySchedule();
-        _nativeBlockingStarted = false;
-        return false;
-      }
-      final success = await NativeService.startDailySchedule(
-        blockedApps,
-        schedule.startMinutes,
-        schedule.endMinutes,
-      );
-      _setStatus(
-        success
-            ? 'Daily schedule activated for ${blockedApps.length} app(s)'
-            : 'Failed to activate daily schedule',
-      );
-      if (!success) {
-        _nativeBlockingStarted = false;
-        await _storageService.clearDailySchedule();
-        await _storageService.saveEndTime(null);
-        await _storageService.saveWholeDeviceMode(false);
-      }
-      return success;
-    }
-
-    if (endTime != null && (blockedApps.isNotEmpty || wholeDevice)) {
-      final success = await NativeService.startBlocking(
-        blockedApps,
-        endTime,
-        wholeDevice: wholeDevice,
-      );
-
-      if (success) {
-        if (wholeDevice) {
-          await NativeService.requestDeviceLock();
-        }
-        _setStatus(
-          wholeDevice
-              ? 'Whole-device lock activated'
-              : 'Native blocking activated for ${blockedApps.length} app(s)',
-        );
-      } else {
-        _nativeBlockingStarted = false;
-        await _storageService.saveEndTime(null);
-        await _storageService.saveWholeDeviceMode(false);
-        _setStatus('Failed to activate native blocking');
-      }
-      return success;
-    }
-
-    _setStatus('No active blocking session');
-    return false;
+    _updateNativeConfiguration(status);
+    final configured = status.sessionConfigured;
+    _nativeBlockingStarted = configured;
+    _setStatus(
+      status.isPaused
+          ? 'Paused — blocking resumes automatically'
+          : status.scheduleEnabled
+          ? status.isActive
+                ? 'Daily schedule is blocking selected apps'
+                : 'Waiting for the next scheduled window'
+          : status.isActive
+          ? status.wholeDevice
+                ? 'Whole-device lock is active'
+                : 'Blocking active for ${status.blockedApps.length} app(s)'
+          : 'No active blocking session',
+    );
+    return configured;
   }
 
   void _setStatus(String message) {
@@ -254,60 +217,93 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
   }
 
   Future<void> _refreshEmergencyExitAvailability() async {
-    final endTime = await _storageService.getEndTime();
-    final schedules = await _storageService.getSchedules();
-    final dailySchedule = await _storageService.getDailySchedule();
     final nativeStatus = await NativeService.getBlockingStatus();
-    if (!mounted) return;
-
-    final oneShotLooksPending =
-        endTime != null &&
-        endTime.isAfter(DateTime.now()) &&
-        schedules.isEmpty &&
-        dailySchedule == null;
-    final nativeSessionMismatch = oneShotLooksPending && !nativeStatus.isActive;
-
+    if (!mounted || nativeStatus == null) {
+      _setStatus('Could not refresh the native session state.');
+      return;
+    }
+    _updateNativeConfiguration(nativeStatus);
     setState(() {
-      _showEmergencyExit = !_accessibilityEnabled || nativeSessionMismatch;
+      _showEmergencyExit =
+          !_accessibilityEnabled || !nativeStatus.sessionConfigured;
     });
   }
 
   Future<void> _startCountdown() async {
-    final schedules = await _storageService.getSchedules();
-    if (schedules.isNotEmpty) {
-      _schedules = schedules;
-      _timer?.cancel();
-      _timer = Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => _updateSchedulesCountdown(),
-      );
-      _updateSchedulesCountdown();
+    final status = await NativeService.getBlockingStatus();
+    if (!mounted || status == null) {
+      _setStatus('Could not refresh the native session state.');
       return;
     }
-    final schedule = await _storageService.getDailySchedule();
-    if (schedule != null) {
-      _schedule = ScheduleWindow(
-        startMinutes: schedule.startMinutes,
-        endMinutes: schedule.endMinutes,
-      );
-      _updateScheduleCountdown();
-      _timer?.cancel();
-      _timer = Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => _updateScheduleCountdown(),
-      );
+    _updateNativeConfiguration(status);
+    if (status.scheduleEnabled) {
+      _startScheduleTicker(status.nextBoundaryMillis);
       return;
+    }
+    if (status.isPaused) {
+      _startPauseTicker(status.timeLeft);
+      return;
+    }
+    if (status.isActive) {
+      _startTicker(DateTime.now().add(status.timeLeft));
+    }
+  }
+
+  void _startPauseTicker(Duration untilReconcile) {
+    _timer?.cancel();
+    if (untilReconcile <= Duration.zero) {
+      unawaited(_resumeAfterPause());
+      return;
+    }
+    final target = DateTime.now().add(untilReconcile);
+
+    void update() {
+      final remaining = target.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        _timer?.cancel();
+        _timer = null;
+        _timeLeft.value = Duration.zero;
+        unawaited(_resumeAfterPause());
+        return;
+      }
+      _timeLeft.value = remaining;
     }
 
-    final status = await NativeService.getBlockingStatus();
-    final DateTime? target;
-    if (status.isActive) {
-      target = DateTime.now().add(status.timeLeft);
-    } else {
-      target = await _storageService.getEndTime();
+    update();
+    if (_timeLeft.value > Duration.zero) {
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) => update());
     }
-    if (target == null) return;
-    _startTicker(target);
+  }
+
+  void _startScheduleTicker(int boundaryMillis) {
+    _timer?.cancel();
+    final target = DateTime.fromMillisecondsSinceEpoch(boundaryMillis);
+
+    void update() {
+      final remaining = target.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        _timer?.cancel();
+        _timer = null;
+        _timeLeft.value = Duration.zero;
+        unawaited(_syncWithNative());
+        return;
+      }
+      _timeLeft.value = remaining;
+    }
+
+    update();
+    if (_timeLeft.value > Duration.zero) {
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) => update());
+    }
+  }
+
+  Future<void> _resumeAfterPause() async {
+    try {
+      await NativeService.reconcileBlocking();
+      await _syncWithNative();
+    } on NativeServiceException catch (error) {
+      _setStatus(error.message);
+    }
   }
 
   void _startTicker(DateTime target) {
@@ -330,17 +326,63 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
   }
 
   Future<void> _syncWithNative() async {
-    final schedules = await _storageService.getSchedules();
-    if (schedules.isNotEmpty) return;
-    final schedule = await _storageService.getDailySchedule();
-    if (schedule != null) {
+    final wasPaused = _isPaused;
+    var status = await NativeService.getBlockingStatus();
+    if (!mounted || status == null) {
+      _setStatus('Could not refresh the native session state.');
       return;
     }
-
-    final status = await NativeService.getBlockingStatus();
-    if (!mounted) return;
+    _updateNativeConfiguration(status);
+    if (status.isPaused && !status.scheduleEnabled) {
+      _setStatus('Paused — blocking resumes automatically');
+      _startPauseTicker(status.timeLeft);
+      return;
+    }
+    if (status.scheduleEnabled) {
+      _nativeBlockingStarted = true;
+      _startScheduleTicker(status.nextBoundaryMillis);
+      if (status.isActive && !status.nativeServiceActive) {
+        _setStatus('Active window detected; reconnecting native blocking…');
+        await NativeService.reconcileBlocking();
+        status = await NativeService.getBlockingStatus() ?? status;
+        if (!mounted) return;
+        _updateNativeConfiguration(status);
+        if (status.isActive && !status.nativeServiceActive) {
+          _setStatus('The native blocking service is not running.');
+          return;
+        }
+      }
+      _startScheduleTicker(status.nextBoundaryMillis);
+      _setStatus(
+        status.isPaused
+            ? 'Paused — blocking resumes automatically'
+            : wasPaused && status.isActive
+            ? 'Blocking resumed — ${status.pauseUsesRemaining} breaks left today'
+            : status.isActive
+            ? 'Apps are disconnected'
+            : 'Next scheduled disconnect',
+      );
+      return;
+    }
     if (status.isActive) {
+      _nativeBlockingStarted = true;
+      if (!status.nativeServiceActive) {
+        _setStatus('Session active; reconnecting native blocking…');
+        await NativeService.reconcileBlocking();
+        status = await NativeService.getBlockingStatus() ?? status;
+        if (!mounted) return;
+        _updateNativeConfiguration(status);
+        if (!status.nativeServiceActive) {
+          _setStatus('The native blocking service is not running.');
+          return;
+        }
+      }
       _startTicker(DateTime.now().add(status.timeLeft));
+      if (wasPaused) {
+        _setStatus(
+          'Blocking resumed — ${status.pauseUsesRemaining} breaks left today',
+        );
+      }
       return;
     }
 
@@ -349,8 +391,6 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
     _nativeBlockingStarted = false;
     _timer?.cancel();
     _timer = null;
-    await _storageService.saveEndTime(null);
-    await _storageService.saveWholeDeviceMode(false);
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const TimerScreen()),
@@ -358,67 +398,52 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
     );
   }
 
-  void _updateScheduleCountdown() {
-    final schedule = _schedule;
-    if (schedule == null) return;
-    final now = DateTime.now();
-    final target = schedule.nextBoundary(now);
-    final inWindow = schedule.contains(now);
-    _timeLeft.value = target.difference(now);
-    _setStatus(
-      inWindow
-          ? 'Daily schedule is blocking selected apps'
-          : 'Next daily block starts at ${_formatClock(schedule.startMinutes)}',
-    );
-  }
-
-  void _updateSchedulesCountdown() {
-    final now = DateTime.now();
-    final inWindow = _schedules.any((schedule) {
-      if (!schedule.days.contains(now.weekday)) return false;
-      return ScheduleWindow(
-        startMinutes: schedule.startMinutes,
-        endMinutes: schedule.endMinutes,
-      ).contains(now);
-    });
-    Duration remaining = const Duration(days: 1);
-    DateTime? next;
-    for (final schedule in _schedules) {
-      final window = ScheduleWindow(
-        startMinutes: schedule.startMinutes,
-        endMinutes: schedule.endMinutes,
-      );
-      if (!schedule.days.contains(now.weekday) && !window.isValid) continue;
-      final boundary = window.nextBoundary(now);
-      if (boundary.isAfter(now) && (next == null || boundary.isBefore(next))) {
-        next = boundary;
+  Future<void> _pauseForFiveMinutes() async {
+    try {
+      final paused = await NativeService.pauseBlocking();
+      if (!paused) {
+        _setStatus('Could not pause blocking. Try again.');
+        return;
       }
+      final status = await NativeService.getBlockingStatus();
+      if (!mounted || status == null) {
+        _setStatus('Could not refresh the paused session state.');
+        return;
+      }
+      _updateNativeConfiguration(status);
+      _setStatus(
+        'Paused for 5 minutes — '
+        '${status.pauseUsesRemaining} breaks left today.',
+      );
+      if (status.scheduleEnabled) {
+        _startScheduleTicker(status.nextBoundaryMillis);
+      } else {
+        _startPauseTicker(status.timeLeft);
+      }
+    } on NativeServiceException catch (error) {
+      _setStatus(error.message);
     }
-    if (next != null) remaining = next.difference(now);
-    _timeLeft.value = remaining;
-    _setStatus(
-      inWindow ? 'Apps are disconnected' : 'Next scheduled disconnect',
-    );
-  }
-
-  String _formatClock(int minutes) {
-    final hour = minutes ~/ 60;
-    final minute = minutes % 60;
-    final period = hour >= 12 ? 'PM' : 'AM';
-    final displayHour = hour % 12 == 0 ? 12 : hour % 12;
-    return '$displayHour:${minute.toString().padLeft(2, '0')} $period';
   }
 
   Future<void> _endSession() async {
     _timer?.cancel();
     _timer = null;
-    await _storageService.clearDailySchedule();
-    await _storageService.clearSchedules();
-    await _storageService.saveEndTime(null);
-    await _storageService.saveWholeDeviceMode(false);
-    await NativeService.stopBlocking();
+    final stopped = await NativeService.stopBlocking();
+    if (!stopped) {
+      _setStatus(
+        'Could not end the session in native storage. Retry when connected.',
+      );
+      return;
+    }
 
     if (!mounted) return;
+    _returnToTimerScreen();
+  }
+
+  void _returnToTimerScreen() {
+    _timer?.cancel();
+    _timer = null;
+    _nativeBlockingStarted = false;
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const TimerScreen()),
       (_) => false,
@@ -429,7 +454,7 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
     final shouldEnd = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('End the daily schedule?'),
+        title: const Text('End schedule(s)?'),
         content: const Text(
           'Selected apps will stop being blocked automatically. You can start '
           'a new schedule from the home screen.',
@@ -441,7 +466,7 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
           ),
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('End schedule'),
+            child: const Text('End schedule(s)'),
           ),
         ],
       ),
@@ -496,9 +521,7 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
         leading: IconButton(
           tooltip: 'Back to timers',
           icon: const Icon(Icons.arrow_back),
-          onPressed: () => Navigator.of(
-            context,
-          ).push(MaterialPageRoute(builder: (_) => const TimerScreen())),
+          onPressed: _returnToTimerScreen,
         ),
         title: const Text('Disconnected'),
         actions: [
@@ -521,9 +544,12 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
               Center(
                 child: Column(
                   children: [
-                    const Text(
-                      'Time remaining',
-                      style: TextStyle(fontSize: 16, color: Color(0xFFB0BEC5)),
+                    Text(
+                      _isPaused ? 'Pause ends in' : 'Time remaining',
+                      style: const TextStyle(
+                        fontSize: 16,
+                        color: Color(0xFFB0BEC5),
+                      ),
                     ),
                     const SizedBox(height: 16),
                     TweenAnimationBuilder<double>(
@@ -549,6 +575,22 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
                 ),
               ),
               const SizedBox(height: 36),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF232323),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.info_outline, color: Color(0xFF03DAC6)),
+                    const SizedBox(width: 10),
+                    Expanded(child: Text(_statusMessage)),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
               Container(
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
@@ -597,12 +639,39 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
                   ],
                 ),
               ),
-              if (_schedule != null) ...[
+              if (_isBlockingActive && !_isPaused) ...[
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: _pauseUsesRemaining > 0
+                        ? _pauseForFiveMinutes
+                        : null,
+                    icon: const Icon(Icons.pause_circle_outline),
+                    label: Text(
+                      _pauseUsesRemaining > 0
+                          ? 'Pause blocking for 5 minutes'
+                          : 'No five-minute breaks left today',
+                    ),
+                  ),
+                ),
+              ],
+              if (_sessionConfigured) ...[
+                const SizedBox(height: 8),
+                Center(
+                  child: Text(
+                    '$_pauseUsesRemaining of 4 five-minute breaks left today',
+                    style: const TextStyle(color: Colors.grey),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ],
+              if (_schedules.isNotEmpty) ...[
                 const SizedBox(height: 20),
                 Center(
                   child: TextButton(
                     onPressed: _confirmEndSchedule,
-                    child: const Text('End daily schedule'),
+                    child: const Text('End schedule(s)'),
                   ),
                 ),
               ],
