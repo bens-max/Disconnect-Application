@@ -10,9 +10,11 @@ send your data to a server.
   stored in the app's private preferences so blocking can work and recover
   after a reboot.
 - The app picker stores its display filters and onboarding completion locally.
-- When enabled, the accessibility service reads the package name of the app in
-  the foreground to compare it with your block list. It does not retrieve
-  window text, passwords, messages, or keystrokes.
+- When enabled, the accessibility service receives foreground-window-change
+  events and uses the foreground app's package name locally to apply your
+  blocking settings. It does not retrieve or store window text, passwords,
+  messages, or keystrokes, and these package names are not sent off your
+  device.
 - Android permissions are used only for the features described in the app:
   accessibility-based blocking, an ongoing session notification, scheduled
   alarms, and reboot recovery.
