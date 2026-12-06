@@ -1,10 +1,10 @@
 # Focus Blocker - Quick Developer Reference
 
-> **Historical design note (last reviewed November 2026).** The file table,
-> permission checklist and performance numbers below are outdated. There is no
-> `BlockingActivity` flow, no usage-stats permission, and no 1-second blocking
-> timer in the shipped app. Use `README.md`, `REVIEW_REPORT.md` and the source
-> code as the source of truth.
+> **ARCHIVED — DO NOT USE THIS FILE AS A DEVELOPER CHECKLIST.** Its file table,
+> commands, permission checklist and performance figures are obsolete. In
+> particular, the shipped app has no `BlockingActivity` flow, Usage Stats
+> permission or 1-second blocking timer. Use `README.md`, `REVIEW_REPORT.md`
+> and the source code for current development information.
 
 ## Files Created/Modified
 
