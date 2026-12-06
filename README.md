@@ -206,8 +206,12 @@ before release.
   measurements; some recorded issues have since been addressed.
 - [`REAL_DEVICE_TEST_CHECKLIST.md`](REAL_DEVICE_TEST_CHECKLIST.md) — OEM and
   Android behavior checks that require physical phones.
-- `SYSTEM_ARCHITECTURE.md`, `ANDROID_NATIVE_IMPLEMENTATION_GUIDE.md`,
-  `QUICK_DEVELOPER_REFERENCE.md` and `SETUP_AND_NEXT_STEPS.md` are historical
-  design notes. They contain claims that were never implemented (for example a
-  `BlockingActivity` countdown screen and a 1-second service timer). Treat this
-  README and the code as the source of truth.
+- [`SYSTEM_ARCHITECTURE.md`](SYSTEM_ARCHITECTURE.md),
+  [`ANDROID_NATIVE_IMPLEMENTATION_GUIDE.md`](ANDROID_NATIVE_IMPLEMENTATION_GUIDE.md),
+  [`QUICK_DEVELOPER_REFERENCE.md`](QUICK_DEVELOPER_REFERENCE.md) and
+  [`SETUP_AND_NEXT_STEPS.md`](SETUP_AND_NEXT_STEPS.md) are archived design
+  notes. Do not use their implementation, permission, build or testing
+  instructions: they describe flows that were never shipped, including a
+  `BlockingActivity` countdown screen and a 1-second service timer. This README,
+  the current source code and the physical-device checklist are the sources of
+  truth.
