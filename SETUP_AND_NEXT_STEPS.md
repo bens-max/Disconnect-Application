@@ -1,10 +1,10 @@
 # Focus Blocker - Setup & Next Steps
 
-> **Historical design note (last reviewed November 2026).** The manual test
-> steps below refer to a `BlockingActivity` screen that the app never launches
-> and to a `FlutterAccessibilityService` plugin that has been removed. The
-> current setup, build and test commands are in `README.md`; verified findings
-> and limitations are in `REVIEW_REPORT.md`.
+> **ARCHIVED — DO NOT FOLLOW THESE SETUP, PERMISSION OR TESTING STEPS.** They
+> describe removed components and flows, including a `BlockingActivity` screen
+> and a `FlutterAccessibilityService` plugin. Use `README.md` for current setup,
+> build and test commands, and `REVIEW_REPORT.md` for verified findings and
+> limitations.
 
 ## 🚀 Getting Started
 
