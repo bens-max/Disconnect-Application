@@ -1,12 +1,10 @@
 # Focus Blocker - Native Android Integration Guide
 
-> **Historical design note (last reviewed November 2026).** Several components
-> described here are not part of the current implementation: `BlockingActivity`
-> is dead code, `UsageStatsUtil` is unused, the app no longer requests
-> `QUERY_ALL_PACKAGES`, `SYSTEM_ALERT_WINDOW`, `PACKAGE_USAGE_STATS` or
-> `DISABLE_KEYGUARD`, and the accessibility service neither retrieves window
-> content nor filters key events. See `README.md` and `REVIEW_REPORT.md` for the
-> verified architecture and permission list.
+> **ARCHIVED — DO NOT FOLLOW THIS IMPLEMENTATION OR PERMISSION GUIDE.** It
+> contains obsolete component, API, permission and testing instructions,
+> including a `BlockingActivity` flow and Usage Stats access that are not part
+> of the shipped app. Use `README.md`, `REVIEW_REPORT.md` and the source code
+> for the current implementation and permission list.
 
 ## Overview
 
