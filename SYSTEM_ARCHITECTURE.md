@@ -1,12 +1,10 @@
 # Focus Blocker - Complete System Architecture
 
-> **Historical design note (last reviewed November 2026).** This document
-> describes an early design, not the shipped implementation. In particular,
-> `BlockingActivity` is not launched (the app returns to the home screen),
-> the accessibility service no longer receives `TYPE_WINDOWS_CHANGED` or key
-> events, and `AppBlockingService` no longer polls every second. The
-> performance tables below were never measured. See `README.md` and
-> `REVIEW_REPORT.md` for the current behaviour and evidence.
+> **ARCHIVED — DO NOT USE THIS FILE TO IMPLEMENT OR VERIFY THE APP.** Its
+> architecture diagrams, component descriptions, performance figures and
+> recovery flows describe an early design, not the shipped implementation.
+> For the current architecture and verified behavior, use `README.md`,
+> `REVIEW_REPORT.md` and the source code.
 
 ## 🏗️ System Overview
 
