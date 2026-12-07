@@ -63,7 +63,7 @@ class AppBlockingService : Service() {
                 if (!promoteToForeground()) {
                     return START_NOT_STICKY
                 }
-                reconcileBoundary()
+                reconcileBlockingState()
             }
             else -> restoreBlockingSession()
         }
@@ -92,12 +92,11 @@ class AppBlockingService : Service() {
             return
         }
         if (BlockingState.isPaused(sharedPreferences)) {
-            pauseOneShotSession()
+            pauseSession()
             return
         }
-        val wholeDevice = sharedPreferences.getBoolean(BlockingState.PREF_WHOLE_DEVICE_MODE, false)
 
-        if (wholeDevice) registerScreenOnReceiver() else unregisterScreenOnReceiver()
+        syncWholeDeviceReceiver()
         scheduleCallback(remaining)
         scheduleBoundaryAlarm(nowWall + remaining)
     }
@@ -107,32 +106,7 @@ class AppBlockingService : Service() {
      * reboot/package update.
      */
     private fun restoreBlockingSession() {
-        if (!promoteToForeground()) return
-        if (BlockingState.hasSchedules(sharedPreferences)) {
-            reconcileScheduleBoundary()
-            return
-        }
-
-        if (!sharedPreferences.getBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, false) ||
-            BlockingState.remainingSessionMillis(sharedPreferences) <= 0L
-        ) {
-            stopBlockingSession()
-            return
-        }
-        if (BlockingState.isPaused(sharedPreferences)) {
-            pauseOneShotSession()
-            return
-        }
-
-        val wholeDevice = sharedPreferences.getBoolean(
-            BlockingState.PREF_WHOLE_DEVICE_MODE,
-            false,
-        )
-        if (wholeDevice) registerScreenOnReceiver() else unregisterScreenOnReceiver()
-        scheduleCallback(BlockingState.remainingSessionMillis(sharedPreferences))
-        scheduleBoundaryAlarm(
-            System.currentTimeMillis() + BlockingState.remainingSessionMillis(sharedPreferences),
-        )
+        reconcileBlockingState()
     }
 
     private fun stopBlockingSession() {
@@ -145,7 +119,7 @@ class AppBlockingService : Service() {
     }
 
     private fun onBoundaryReached() {
-        reconcileBoundary()
+        reconcileBlockingState()
     }
 
     private fun scheduleCallback(delayMillis: Long) {
@@ -153,7 +127,7 @@ class AppBlockingService : Service() {
         handler.postDelayed(boundaryRunnable, delayMillis.coerceAtLeast(1L))
     }
 
-    private fun scheduleNextDailyBoundary(isActive: Boolean) {
+    private fun scheduleNextBlockingBoundary(isActive: Boolean) {
         val now = System.currentTimeMillis()
         val boundary = BlockingState.nextBlockingBoundary(sharedPreferences, now)
         if (isActive) {
@@ -164,42 +138,35 @@ class AppBlockingService : Service() {
         scheduleBoundaryAlarm(boundary)
     }
 
-    private fun reconcileScheduleBoundary() {
+    /** Reconciles a state that may contain a one-time session, schedules, or both. */
+    private fun reconcileBlockingState() {
         val now = System.currentTimeMillis()
+        BlockingState.clearExpiredOneShotState(sharedPreferences, now)
+        if (!BlockingState.hasConfiguredSession(sharedPreferences, now)) {
+            stopBlockingSession()
+            return
+        }
+        if (BlockingState.isPaused(sharedPreferences, now)) {
+            pauseSession()
+            return
+        }
         val active = BlockingState.isBlockingNow(sharedPreferences, now)
-        if (active) {
-            if (!promoteToForeground()) return
-            updateNotification()
-        } else {
+        if (!active) {
             sharedPreferences.edit()
                 .putBoolean(BlockingState.PREF_NATIVE_SERVICE_ACTIVE, false)
                 .apply()
-        }
-        scheduleNextDailyBoundary(active)
-        if (!active) {
+            scheduleNextBlockingBoundary(isActive = false)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+            return
         }
+        if (!promoteToForeground()) return
+        syncWholeDeviceReceiver()
+        updateNotification()
+        scheduleNextBlockingBoundary(isActive = true)
     }
 
-    private fun reconcileBoundary() {
-        if (BlockingState.hasSchedules(sharedPreferences)) {
-            reconcileScheduleBoundary()
-        } else if (!sharedPreferences.getBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, false) ||
-            BlockingState.remainingSessionMillis(sharedPreferences) <= 0L
-        ) {
-            stopBlockingSession()
-        } else if (BlockingState.isPaused(sharedPreferences)) {
-            pauseOneShotSession()
-        } else {
-            if (!promoteToForeground()) return
-            val remaining = BlockingState.remainingSessionMillis(sharedPreferences)
-            scheduleCallback(remaining)
-            scheduleBoundaryAlarm(System.currentTimeMillis() + remaining)
-        }
-    }
-
-    private fun pauseOneShotSession() {
+    private fun pauseSession() {
         cancelScheduledWork()
         unregisterScreenOnReceiver()
         sharedPreferences.edit()
@@ -211,6 +178,18 @@ class AppBlockingService : Service() {
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /**
+     * Screen-on relocking is only needed while a whole-device one-time session
+     * is actually running. Schedules only block selected apps.
+     */
+    private fun syncWholeDeviceReceiver() {
+        val wholeDeviceActive =
+            sharedPreferences.getBoolean(BlockingState.PREF_WHOLE_DEVICE_MODE, false) &&
+                BlockingState.hasActiveOneShotSession(sharedPreferences) &&
+                !BlockingState.isPaused(sharedPreferences)
+        if (wholeDeviceActive) registerScreenOnReceiver() else unregisterScreenOnReceiver()
     }
 
     private fun scheduleBoundaryAlarm(boundaryMillis: Long) {
@@ -286,8 +265,8 @@ class AppBlockingService : Service() {
         val countdownTarget: Long
 
         if (BlockingState.hasSchedules(sharedPreferences)) {
-            val active = BlockingState.isScheduleActive(sharedPreferences, nowWall)
-            countdownTarget = BlockingState.nextScheduleBoundary(
+            val active = BlockingState.isBlockingNow(sharedPreferences, nowWall)
+            countdownTarget = BlockingState.nextBlockingBoundary(
                 sharedPreferences,
                 nowWall,
             )
@@ -300,8 +279,12 @@ class AppBlockingService : Service() {
                 }
         } else {
             countdownTarget = nowWall + BlockingState.remainingSessionMillis(sharedPreferences)
+            val wholeDevice = sharedPreferences.getBoolean(
+                BlockingState.PREF_WHOLE_DEVICE_MODE,
+                false,
+            )
             title = "Disconnect is active"
-            text = "Selected apps are blocked"
+            text = if (wholeDevice) "Whole device is locked" else "Selected apps are blocked"
         }
 
         val contentIntent = Intent(this, MainActivity::class.java).apply {
