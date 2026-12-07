@@ -184,14 +184,16 @@ class MainActivity : FlutterActivity() {
                         } catch (error: IllegalArgumentException) {
                             result.error("INVALID_SCHEDULE_REQUEST", error.message, null)
                         } catch (error: SecurityException) {
-                            clearFailedBlockingState()
+                            // Only roll back the schedules; a one-time session
+                            // that is still running must keep blocking.
+                            sessionRepository.stopSchedules()
                             result.error(
                                 "SERVICE_PERMISSION",
                                 "Foreground service permission was denied",
                                 error.message,
                             )
                         } catch (error: IllegalStateException) {
-                            clearFailedBlockingState()
+                            sessionRepository.stopSchedules()
                             result.error(
                                 "SERVICE_START_FAILED",
                                 "Foreground service could not be started",
@@ -202,6 +204,29 @@ class MainActivity : FlutterActivity() {
                     "stopBlocking" -> {
                         stopBlocking()
                         result.success(true)
+                    }
+                    "stopSchedules" -> {
+                        try {
+                            val keepOneShot = sessionRepository.stopSchedules()
+                            if (keepOneShot) {
+                                reconcileBlocking()
+                            } else {
+                                stopService(Intent(this, AppBlockingService::class.java))
+                            }
+                            result.success(true)
+                        } catch (error: IllegalStateException) {
+                            result.error(
+                                "SCHEDULE_REMOVE_FAILED",
+                                "Could not remove the schedules",
+                                error.message,
+                            )
+                        } catch (error: SecurityException) {
+                            result.error(
+                                "SERVICE_PERMISSION",
+                                "Foreground service permission was denied",
+                                error.message,
+                            )
+                        }
                     }
                     "reconcileBlocking" -> {
                         result.success(reconcileBlocking())
