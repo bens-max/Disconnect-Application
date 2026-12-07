@@ -217,6 +217,7 @@ class BlockingStateTest {
         val nowElapsed = SystemClock.elapsedRealtime()
 
         repeat(BlockingState.MAX_DAILY_PAUSE_USES) {
+            repository.stop()
             repository.startOneShot(
                 blockedApps = listOf("com.example.blocked"),
                 endTimeMillis = System.currentTimeMillis() + 60 * 60 * 1000L,
@@ -226,6 +227,7 @@ class BlockingStateTest {
         }
 
         assertEquals(0, BlockingState.pauseUsesRemaining(prefs, nowWall))
+        repository.stop()
         repository.startOneShot(
             blockedApps = listOf("com.example.blocked"),
             endTimeMillis = System.currentTimeMillis() + 60 * 60 * 1000L,
@@ -667,6 +669,142 @@ class BlockingStateTest {
             // Expected: native state must enforce the same limit as the UI.
         }
     }
+
+    @Test
+    fun savingScheduleAfterTheOneTimeEndPreservesRunningOneShot() {
+        val prefs = preferences()
+        val repository = SessionRepository(prefs)
+        val now = System.currentTimeMillis()
+        repository.startOneShot(
+            blockedApps = listOf("com.example.blocked"),
+            endTimeMillis = now + 2 * 60 * 60 * 1000L,
+            wholeDevice = false,
+        )
+        val startCalendar = Calendar.getInstance().apply {
+            timeInMillis = now
+            add(Calendar.HOUR_OF_DAY, 3)
+        }
+        val start = startCalendar.get(Calendar.HOUR_OF_DAY) * 60 +
+            startCalendar.get(Calendar.MINUTE)
+
+        repository.startSchedules(
+            blockedApps = listOf("com.example.blocked"),
+            schedulesJson = scheduleJson(
+                start,
+                (start + 60) % (24 * 60),
+                BlockingState.dartWeekday(startCalendar.get(Calendar.DAY_OF_WEEK)),
+            ),
+        )
+
+        assertTrue(BlockingState.hasSchedules(prefs))
+        assertTrue(BlockingState.hasActiveOneShotSession(prefs))
+        assertTrue(BlockingState.isBlockingNow(prefs))
+        assertTrue(
+            BlockingState.statusSnapshot(prefs).getValue("oneTimeActive") as Boolean,
+        )
+    }
+
+    @Test
+    fun scheduleStartingBeforeTheRunningOneTimeEndsIsRejected() {
+        val prefs = preferences()
+        val repository = SessionRepository(prefs)
+        val now = System.currentTimeMillis()
+        repository.startOneShot(
+            blockedApps = listOf("com.example.blocked"),
+            endTimeMillis = now + 2 * 60 * 60 * 1000L,
+            wholeDevice = false,
+        )
+        val startCalendar = Calendar.getInstance().apply {
+            timeInMillis = now
+            add(Calendar.HOUR_OF_DAY, 1)
+        }
+        val start = startCalendar.get(Calendar.HOUR_OF_DAY) * 60 +
+            startCalendar.get(Calendar.MINUTE)
+
+        try {
+            repository.startSchedules(
+                blockedApps = listOf("com.example.blocked"),
+                schedulesJson = scheduleJson(
+                    start,
+                    (start + 60) % (24 * 60),
+                    BlockingState.dartWeekday(startCalendar.get(Calendar.DAY_OF_WEEK)),
+                ),
+            )
+            fail("A schedule that starts before the one-time session ends must be rejected")
+        } catch (expected: IllegalArgumentException) {
+            assertEquals(
+                "A schedule cannot start before the current one-time session ends",
+                expected.message,
+            )
+        }
+        assertFalse(BlockingState.hasSchedules(prefs))
+        assertTrue(BlockingState.hasActiveOneShotSession(prefs))
+    }
+
+    @Test
+    fun removingSchedulesKeepsTheRunningOneTimeSession() {
+        val prefs = preferences()
+        val repository = SessionRepository(prefs)
+        val now = System.currentTimeMillis()
+        repository.startOneShot(
+            blockedApps = listOf("com.example.blocked"),
+            endTimeMillis = now + 2 * 60 * 60 * 1000L,
+            wholeDevice = false,
+        )
+        val startCalendar = Calendar.getInstance().apply {
+            timeInMillis = now
+            add(Calendar.HOUR_OF_DAY, 3)
+        }
+        val start = startCalendar.get(Calendar.HOUR_OF_DAY) * 60 +
+            startCalendar.get(Calendar.MINUTE)
+        repository.startSchedules(
+            blockedApps = listOf("com.example.blocked"),
+            schedulesJson = scheduleJson(
+                start,
+                (start + 60) % (24 * 60),
+                BlockingState.dartWeekday(startCalendar.get(Calendar.DAY_OF_WEEK)),
+            ),
+        )
+
+        assertTrue(repository.stopSchedules())
+
+        assertFalse(BlockingState.hasSchedules(prefs))
+        assertTrue(BlockingState.hasActiveOneShotSession(prefs))
+        assertTrue(BlockingState.isBlockingNow(prefs))
+    }
+
+    @Test
+    fun oneShotCannotStartWhileSchedulesAreConfigured() {
+        val prefs = preferences()
+        val repository = SessionRepository(prefs)
+        val start = (BlockingState.currentMinutes() + 60) % (24 * 60)
+        repository.startSchedules(
+            blockedApps = listOf("com.example.blocked"),
+            schedulesJson = scheduleJson(start, (start + 60) % (24 * 60), 1),
+        )
+
+        try {
+            repository.startOneShot(
+                blockedApps = listOf("com.example.blocked"),
+                endTimeMillis = System.currentTimeMillis() + 60 * 60 * 1000L,
+                wholeDevice = false,
+            )
+            fail("A one-time session must not start while a schedule is configured")
+        } catch (expected: IllegalArgumentException) {
+            assertEquals(
+                "Only one blocking session can be configured at a time",
+                expected.message,
+            )
+        }
+    }
+
+    private fun scheduleJson(startMinutes: Int, endMinutes: Int, day: Int): String =
+        JSONArray().put(
+            JSONObject()
+                .put("startMinutes", startMinutes)
+                .put("endMinutes", endMinutes)
+                .put("days", JSONArray().put(day)),
+        ).toString()
 
     private fun localDateTime(
         year: Int,
