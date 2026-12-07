@@ -19,6 +19,9 @@ class SessionRepository(private val prefs: SharedPreferences) {
         endTimeMillis: Long,
         wholeDevice: Boolean,
     ) {
+        require(!BlockingState.hasConfiguredSession(prefs)) {
+            "Only one blocking session can be configured at a time"
+        }
         require(
             !wholeDevice ||
                 endTimeMillis - System.currentTimeMillis() <=
@@ -50,33 +53,57 @@ class SessionRepository(private val prefs: SharedPreferences) {
         }
     }
 
-    fun startSchedules(blockedApps: List<String>, schedulesJson: String) {
-        val schedules = BlockingState.parseSchedules(schedulesJson)
-        require(blockedApps.isNotEmpty()) { "Select at least one app" }
-        require(
-            schedules.isNotEmpty() &&
-                JSONArray(schedulesJson).length() == schedules.size,
-        ) { "At least one valid schedule is required" }
-        require(!BlockingState.schedulesOverlap(schedules)) {
-            "Schedule windows cannot overlap, including across midnight"
+    fun startSchedules(blockedApps: List<String>, schedulesJson: String) =
+        synchronized(BlockingState) {
+            val nowWall = System.currentTimeMillis()
+            val schedules = BlockingState.parseSchedules(schedulesJson)
+            require(blockedApps.isNotEmpty()) { "Select at least one app" }
+            require(
+                schedules.isNotEmpty() &&
+                    JSONArray(schedulesJson).length() == schedules.size,
+            ) { "At least one valid schedule is required" }
+            require(!BlockingState.schedulesOverlap(schedules)) {
+                "Schedule windows cannot overlap, including across midnight"
+            }
+
+            // A one-time session and schedules may coexist. The one-time
+            // session owns the device until it expires, so a new schedule may
+            // not start inside that remaining window.
+            val oneTimeActive = BlockingState.hasActiveOneShotSession(prefs, nowWall)
+            // The elapsed-realtime end is authoritative during a session; use
+            // the remaining duration instead of the raw wall-clock value.
+            val oneTimeEnd = nowWall +
+                BlockingState.remainingSessionMillis(prefs, nowWall)
+            if (oneTimeActive && oneTimeEnd > nowWall) {
+                require(
+                    schedules.none { schedule ->
+                        BlockingState.scheduleConflictsWithRange(
+                            schedule,
+                            nowWall,
+                            oneTimeEnd,
+                        )
+                    },
+                ) {
+                    "A schedule cannot start before the current one-time session ends"
+                }
+            }
+
+            prefs.edit().apply {
+                putStringSet(BlockingState.PREF_BLOCKED_APPS, blockedApps.toSet())
+                putString(BlockingState.PREF_SCHEDULES_JSON, schedulesJson)
+                putBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, true)
+                removeLegacyScheduleKeys(this)
+                if (!oneTimeActive) {
+                    putBoolean(BlockingState.PREF_WHOLE_DEVICE_MODE, false)
+                    putBoolean(BlockingState.PREF_DEVICE_LOCK_REQUESTED, false)
+                    remove(BlockingState.PREF_BLOCK_END_TIME)
+                    remove(BlockingState.PREF_BLOCK_END_ELAPSED)
+                    removePause()
+                }
+                putLong(BlockingState.PREF_LAST_BLOCKING_TRANSITION, nowWall)
+                check(commit()) { "Could not save the blocking schedules" }
+            }
         }
-        prefs.edit().apply {
-            putStringSet(BlockingState.PREF_BLOCKED_APPS, blockedApps.toSet())
-            putString(BlockingState.PREF_SCHEDULES_JSON, schedulesJson)
-            putBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, true)
-            putBoolean(BlockingState.PREF_WHOLE_DEVICE_MODE, false)
-            putBoolean(BlockingState.PREF_DEVICE_LOCK_REQUESTED, false)
-            remove(BlockingState.PREF_BLOCK_END_TIME)
-            remove(BlockingState.PREF_BLOCK_END_ELAPSED)
-            removePause()
-            removeLegacyScheduleKeys(this)
-            putLong(
-                BlockingState.PREF_LAST_BLOCKING_TRANSITION,
-                System.currentTimeMillis(),
-            )
-            check(commit()) { "Could not save the blocking schedules" }
-        }
-    }
 
     fun stop() {
         prefs.edit().apply {
@@ -95,6 +122,28 @@ class SessionRepository(private val prefs: SharedPreferences) {
             )
             check(commit()) { "Could not clear the blocking session" }
         }
+    }
+
+    /**
+     * Removes every scheduled window. A still-running one-time session is
+     * kept so saving or removing schedules never cuts a one-time session
+     * short. Returns true when a one-time session remains configured.
+     */
+    fun stopSchedules(): Boolean = synchronized(BlockingState) {
+        val nowWall = System.currentTimeMillis()
+        val keepOneShot = BlockingState.hasActiveOneShotSession(prefs, nowWall)
+        if (!keepOneShot) {
+            stop()
+        } else {
+            prefs.edit().apply {
+                remove(BlockingState.PREF_SCHEDULES_JSON)
+                removeLegacyScheduleKeys(this)
+                putBoolean(BlockingState.PREF_IS_BLOCKING_ACTIVE, true)
+                putLong(BlockingState.PREF_LAST_BLOCKING_TRANSITION, nowWall)
+                check(commit()) { "Could not remove the blocking schedules" }
+            }
+        }
+        keepOneShot
     }
 
     fun updateBlockedApps(blockedApps: List<String>): Boolean =
