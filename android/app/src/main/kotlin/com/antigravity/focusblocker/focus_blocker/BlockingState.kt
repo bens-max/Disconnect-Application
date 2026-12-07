@@ -177,6 +177,52 @@ object BlockingState {
         return candidates.minOrNull() ?: nowMillis + 24 * 60 * 60 * 1000L
     }
 
+    /**
+     * Next time the given schedule starts after [nowMillis]. Returns a week
+     * from now when no start can be found (invalid or empty day selection).
+     */
+    fun nextScheduleStartMillis(
+        schedule: ScheduleEntry,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Long {
+        val nowCalendar = Calendar.getInstance().apply { timeInMillis = nowMillis }
+        for (offset in 0..7) {
+            val dayCalendar = (nowCalendar.clone() as Calendar).apply {
+                add(Calendar.DAY_OF_YEAR, offset)
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            if (dartWeekday(dayCalendar.get(Calendar.DAY_OF_WEEK)) !in schedule.days) {
+                continue
+            }
+            val candidate = (dayCalendar.clone() as Calendar).apply {
+                set(Calendar.HOUR_OF_DAY, schedule.startMinutes / 60)
+                set(Calendar.MINUTE, schedule.startMinutes % 60)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            if (candidate > nowMillis) return candidate
+        }
+        return nowMillis + 7 * 24 * 60 * 60 * 1000L
+    }
+
+    /**
+     * True when [schedule] would block at any point between [rangeStartMillis]
+     * and [rangeEndMillis]. Used to stop a new schedule from overlapping the
+     * remaining time of a one-time session.
+     */
+    fun scheduleConflictsWithRange(
+        schedule: ScheduleEntry,
+        rangeStartMillis: Long,
+        rangeEndMillis: Long,
+    ): Boolean {
+        if (rangeEndMillis <= rangeStartMillis) return false
+        if (isWithinSchedules(listOf(schedule), rangeStartMillis)) return true
+        return nextScheduleStartMillis(schedule, rangeStartMillis) < rangeEndMillis
+    }
+
     fun dartWeekday(androidDay: Int): Int = when (androidDay) {
         Calendar.MONDAY -> 1
         Calendar.TUESDAY -> 2
@@ -279,11 +325,8 @@ object BlockingState {
         ) {
             return false
         }
-        return if (hasSchedules(prefs)) {
-            isScheduleActive(prefs, nowWall)
-        } else {
-            remainingSessionMillis(prefs, nowWall, nowElapsed) > 0L
-        }
+        return hasActiveOneShotSession(prefs, nowWall, nowElapsed) ||
+            (hasSchedules(prefs) && isScheduleActive(prefs, nowWall))
     }
 
     fun nextBlockingBoundary(
@@ -292,11 +335,14 @@ object BlockingState {
         nowElapsed: Long = SystemClock.elapsedRealtime(),
     ): Long {
         if (!hasConfiguredSession(prefs, nowWall, nowElapsed)) return nowWall
-        val sessionBoundary = if (hasSchedules(prefs)) {
-            nextScheduleBoundary(prefs, nowWall)
-        } else {
-            nowWall + remainingSessionMillis(prefs, nowWall, nowElapsed)
+        val boundaries = mutableListOf<Long>()
+        if (hasActiveOneShotSession(prefs, nowWall, nowElapsed)) {
+            boundaries.add(nowWall + remainingSessionMillis(prefs, nowWall, nowElapsed))
         }
+        if (hasSchedules(prefs)) {
+            boundaries.add(nextScheduleBoundary(prefs, nowWall))
+        }
+        val sessionBoundary = boundaries.minOrNull() ?: nowWall
         val pauseRemaining = pauseRemainingMillis(prefs, nowWall, nowElapsed)
         return if (pauseRemaining > 0L) {
             minOf(sessionBoundary, nowWall + pauseRemaining)
@@ -323,9 +369,42 @@ object BlockingState {
         check(editor.commit()) { "Could not restore the gentle pause state" }
     }
 
-    fun hasActiveOneShotSession(prefs: SharedPreferences): Boolean =
-        prefs.getBoolean(PREF_IS_BLOCKING_ACTIVE, false) &&
-            remainingSessionMillis(prefs) > 0L
+    fun hasActiveOneShotSession(
+        prefs: SharedPreferences,
+        nowWall: Long = System.currentTimeMillis(),
+        nowElapsed: Long = SystemClock.elapsedRealtime(),
+    ): Boolean = prefs.getBoolean(PREF_IS_BLOCKING_ACTIVE, false) &&
+        remainingSessionMillis(prefs, nowWall, nowElapsed) > 0L
+
+    /**
+     * Drops one-time-only fields once that session has expired but daily
+     * schedules remain. Without this a stale whole-device flag would survive
+     * into the schedule-only state.
+     */
+    fun clearExpiredOneShotState(
+        prefs: SharedPreferences,
+        nowWall: Long = System.currentTimeMillis(),
+        nowElapsed: Long = SystemClock.elapsedRealtime(),
+    ): Boolean {
+        if (!hasSchedules(prefs) ||
+            !prefs.getBoolean(PREF_IS_BLOCKING_ACTIVE, false) ||
+            hasActiveOneShotSession(prefs, nowWall, nowElapsed) ||
+            (!prefs.getBoolean(PREF_WHOLE_DEVICE_MODE, false) &&
+                !prefs.getBoolean(PREF_DEVICE_LOCK_REQUESTED, false) &&
+                !prefs.contains(PREF_BLOCK_END_TIME) &&
+                !prefs.contains(PREF_BLOCK_END_ELAPSED))
+        ) {
+            return false
+        }
+        prefs.edit().apply {
+            putBoolean(PREF_WHOLE_DEVICE_MODE, false)
+            putBoolean(PREF_DEVICE_LOCK_REQUESTED, false)
+            remove(PREF_BLOCK_END_TIME)
+            remove(PREF_BLOCK_END_ELAPSED)
+            apply()
+        }
+        return true
+    }
 
     fun reanchorSessionAfterReboot(
         prefs: SharedPreferences,
@@ -349,9 +428,7 @@ object BlockingState {
         nowElapsed: Long = SystemClock.elapsedRealtime(),
         toleranceMillis: Long = 5 * 60 * 1000L,
     ): Boolean {
-        if (hasSchedules(prefs) ||
-            !prefs.getBoolean(PREF_IS_BLOCKING_ACTIVE, false)
-        ) {
+        if (!prefs.getBoolean(PREF_IS_BLOCKING_ACTIVE, false)) {
             return false
         }
         val elapsedEnd = prefs.getLong(PREF_BLOCK_END_ELAPSED, 0L)
@@ -389,14 +466,19 @@ object BlockingState {
         ) {
             return false
         }
-        return isBlockingNow(prefs, nowMillis, nowElapsed)
+        // Whole-device locking belongs to the one-time session. A daily
+        // schedule may coexist with it, but must never keep re-locking the
+        // device after the one-time session has ended.
+        return hasActiveOneShotSession(prefs, nowMillis, nowElapsed) &&
+            isBlockingNow(prefs, nowMillis, nowElapsed)
     }
 
     fun shouldRelockOnServiceConnected(
         prefs: SharedPreferences,
         nowMillis: Long = System.currentTimeMillis(),
         nowElapsed: Long = SystemClock.elapsedRealtime(),
-    ): Boolean = isBlockingNow(prefs, nowMillis, nowElapsed) &&
+    ): Boolean = hasActiveOneShotSession(prefs, nowMillis, nowElapsed) &&
+        isBlockingNow(prefs, nowMillis, nowElapsed) &&
         (prefs.getBoolean(PREF_DEVICE_LOCK_REQUESTED, false) ||
             shouldRelockOnScreenOn(prefs, nowMillis, nowElapsed))
 
@@ -472,6 +554,7 @@ object BlockingState {
         val schedules = readSchedules(prefs)
         val scheduleEnabled = schedules.isNotEmpty()
         val sessionConfigured = hasConfiguredSession(prefs, nowMillis, nowElapsed)
+        val oneTimeActive = hasActiveOneShotSession(prefs, nowMillis, nowElapsed)
         val pauseRemaining = pauseRemainingMillis(prefs, nowMillis, nowElapsed)
         val isPaused = sessionConfigured && pauseRemaining > 0L
         val isActive = isBlockingNow(prefs, nowMillis, nowElapsed)
@@ -500,13 +583,20 @@ object BlockingState {
         return mapOf(
             "isActive" to isActive,
             "timeLeftMillis" to timeLeft,
-            "endTimeMillis" to if (scheduleEnabled) {
-                boundary
-            } else {
-                prefs.getLong(PREF_BLOCK_END_TIME, 0L)
+            "endTimeMillis" to when {
+                oneTimeActive -> prefs.getLong(PREF_BLOCK_END_TIME, 0L)
+                scheduleEnabled -> boundary
+                else -> prefs.getLong(PREF_BLOCK_END_TIME, 0L)
             },
+            "oneTimeActive" to oneTimeActive,
+            "oneTimeEndTimeMillis" to prefs.getLong(PREF_BLOCK_END_TIME, 0L),
             "blockedApps" to blockedApps,
-            "wholeDevice" to prefs.getBoolean(PREF_WHOLE_DEVICE_MODE, false),
+            // Whole-device mode only applies to a one-time session. Once that
+            // expires, remaining schedules block selected apps only.
+            "wholeDevice" to (
+                oneTimeActive &&
+                    prefs.getBoolean(PREF_WHOLE_DEVICE_MODE, false)
+                ),
             "scheduleEnabled" to scheduleEnabled,
             "nextBoundaryMillis" to boundary,
             "sessionConfigured" to sessionConfigured,
