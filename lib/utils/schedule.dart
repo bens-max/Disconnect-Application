@@ -54,6 +54,16 @@ class ScheduledWindow {
     return minutes < endMinutes && days.contains(previousWeekday);
   }
 
+  /// Whether this daily window is active at [start] or begins before [end].
+  ///
+  /// Used to keep a newly added schedule from overlapping the remaining part
+  /// of a running one-time session.
+  bool conflictsWithRange(DateTime start, DateTime end) {
+    if (!isValid || !start.isBefore(end)) return false;
+    if (isActiveAt(start)) return true;
+    return nextBoundary(start).isBefore(end);
+  }
+
   DateTime nextBoundary(DateTime now) {
     if (!isValid) {
       throw ArgumentError.value(this, 'schedule', 'Invalid schedule window');
