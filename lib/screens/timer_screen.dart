@@ -29,6 +29,7 @@ class _TimerScreenState extends State<TimerScreen> with WidgetsBindingObserver {
   bool _isStarting = false;
   bool _hasActiveSession = false;
   bool _hasDailySchedule = false;
+  bool _oneTimeActive = false;
   bool _isBlockingNow = false;
   bool _isNativeStatusKnown = false;
   int _nextBoundaryMillis = 0;
@@ -57,6 +58,7 @@ class _TimerScreenState extends State<TimerScreen> with WidgetsBindingObserver {
       if (status == null) return;
       _selectedAppCount = status.blockedApps.length;
       _hasDailySchedule = status.scheduleEnabled;
+      _oneTimeActive = status.oneTimeActive;
       _hasActiveSession = status.sessionConfigured;
       _isBlockingNow = status.isActive;
       _nextBoundaryMillis = status.nextBoundaryMillis;
@@ -94,20 +96,9 @@ class _TimerScreenState extends State<TimerScreen> with WidgetsBindingObserver {
   Future<void> _disconnect() async {
     if (_isStarting) return;
     if (_timerType == _TimerType.daily) {
-      final sessionConfigured = await _isBlockingCurrentlyActive();
-      if (sessionConfigured == null) {
-        _showMessage('Could not read the native session state. Try again.');
-        return;
-      }
-      if (sessionConfigured) {
-        if (mounted) {
-          setState(() => _hasActiveSession = true);
-          _showMessage(
-            'Apps are already disconnected. End the current session before starting another timer.',
-          );
-        }
-        return;
-      }
+      // Scheduling stays available while a one-time session is running. The
+      // schedule screen rejects windows that would start before that session
+      // ends.
       if (_scope == _BlockingScope.allApps) {
         _showMessage(
           'Daily whole-device blocking is not available yet. Choose selected apps.',
@@ -356,6 +347,8 @@ class _TimerScreenState extends State<TimerScreen> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
+                const SizedBox(height: 12),
+                _buildActiveSessionNotice(theme),
                 const SizedBox(height: 16),
               ],
               _buildTimerTypeSelector(theme),
@@ -369,7 +362,9 @@ class _TimerScreenState extends State<TimerScreen> with WidgetsBindingObserver {
               const SizedBox(height: 20),
               ElevatedButton.icon(
                 onPressed:
-                    _isStarting || _hasActiveSession || !_isNativeStatusKnown
+                    _isStarting ||
+                        !_isNativeStatusKnown ||
+                        (_timerType == _TimerType.oneTime && _hasActiveSession)
                     ? null
                     : _disconnect,
                 icon: Icon(
@@ -397,6 +392,41 @@ class _TimerScreenState extends State<TimerScreen> with WidgetsBindingObserver {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildActiveSessionNotice(ThemeData theme) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white10),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.info_outline, color: Color(0xFF03DAC6)),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              _hasDailySchedule && _oneTimeActive
+                  ? 'A one-time session and schedules are active. You can add '
+                        'or edit schedules, but they must start after the '
+                        'one-time session ends. Another one-time session is '
+                        'blocked until this one or the schedules end.'
+                  : _hasDailySchedule
+                  ? 'Schedules are set. You can add or edit them, but another '
+                        'one-time session can only start after you end the '
+                        'schedules.'
+                  : 'A one-time session is running. You can add a schedule, '
+                        'but it must start after this session ends, and another '
+                        'one-time session can only start after this one ends.',
+              style: const TextStyle(color: Colors.white70, height: 1.35),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -510,9 +540,7 @@ class _TimerScreenState extends State<TimerScreen> with WidgetsBindingObserver {
         ),
       ],
       selected: {_timerType},
-      onSelectionChanged: _hasActiveSession
-          ? null
-          : (value) => setState(() => _timerType = value.first),
+      onSelectionChanged: (value) => setState(() => _timerType = value.first),
       style: ButtonStyle(
         shape: WidgetStatePropertyAll(
           RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -728,15 +756,12 @@ class _TimerScreenState extends State<TimerScreen> with WidgetsBindingObserver {
   ) {
     final selected = _scope == scope;
     return InkWell(
-      onTap: _hasActiveSession
-          ? null
-          : () {
-              setState(() => _scope = scope);
-              if (scope == _BlockingScope.selectedApps &&
-                  _selectedAppCount == 0) {
-                _chooseApps();
-              }
-            },
+      onTap: () {
+        setState(() => _scope = scope);
+        if (scope == _BlockingScope.selectedApps && _selectedAppCount == 0) {
+          _chooseApps();
+        }
+      },
       borderRadius: BorderRadius.circular(18),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 220),
