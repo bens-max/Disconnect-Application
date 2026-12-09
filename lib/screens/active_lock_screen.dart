@@ -456,8 +456,9 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
       builder: (dialogContext) => AlertDialog(
         title: const Text('End schedule(s)?'),
         content: const Text(
-          'Selected apps will stop being blocked automatically. You can start '
-          'a new schedule from the home screen.',
+          'Scheduled windows will stop blocking selected apps. A one-time '
+          'session that is still running will keep blocking until it ends. '
+          'You can start a new schedule from the home screen.',
         ),
         actions: [
           TextButton(
@@ -471,7 +472,20 @@ class _ActiveLockScreenState extends State<ActiveLockScreen>
         ],
       ),
     );
-    if (shouldEnd == true) await _endSession();
+    if (shouldEnd == true) await _endSchedules();
+  }
+
+  Future<void> _endSchedules() async {
+    try {
+      final stopped = await NativeService.stopSchedules();
+      if (!stopped) {
+        _setStatus('Could not end the schedules in native storage.');
+        return;
+      }
+      await _syncWithNative();
+    } on NativeServiceException catch (error) {
+      _setStatus(error.message);
+    }
   }
 
   Future<void> _confirmEmergencyExit() async {
