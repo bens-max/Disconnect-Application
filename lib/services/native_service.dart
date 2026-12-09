@@ -218,6 +218,16 @@ class NativeService {
     }
   }
 
+  /// Remove every scheduled window. A running one-time session is preserved.
+  static Future<bool> stopSchedules() async {
+    try {
+      final result = await _invoke<bool>('stopSchedules');
+      return result ?? false;
+    } on Object catch (error) {
+      throw _exception(error);
+    }
+  }
+
   /// Stop app blocking
   static Future<bool> stopBlocking() async {
     try {
@@ -269,6 +279,11 @@ class NativeService {
         isPaused: result['isPaused'] as bool? ?? false,
         pauseUsesRemaining: result['pauseUsesRemaining'] as int? ?? 4,
         pauseUntilMillis: result['pauseUntilMillis'] as int? ?? 0,
+        oneTimeActive: result['oneTimeActive'] as bool? ?? false,
+        oneTimeEndTimeMillis:
+            result['oneTimeEndTimeMillis'] as int? ??
+            result['endTimeMillis'] as int? ??
+            0,
         nextBoundaryMillis:
             result['nextBoundaryMillis'] as int? ??
             result['endTimeMillis'] as int? ??
@@ -310,6 +325,8 @@ class BlockingStatus {
   final bool isPaused;
   final int pauseUsesRemaining;
   final int pauseUntilMillis;
+  final bool oneTimeActive;
+  final int oneTimeEndTimeMillis;
   final int nextBoundaryMillis;
   final bool accessibilityConnected;
   final bool notificationsEnabled;
@@ -330,6 +347,8 @@ class BlockingStatus {
     required this.isPaused,
     required this.pauseUsesRemaining,
     required this.pauseUntilMillis,
+    required this.oneTimeActive,
+    required this.oneTimeEndTimeMillis,
     required this.nextBoundaryMillis,
     required this.accessibilityConnected,
     required this.notificationsEnabled,
@@ -351,6 +370,8 @@ class BlockingStatus {
     isPaused: false,
     pauseUsesRemaining: 4,
     pauseUntilMillis: 0,
+    oneTimeActive: false,
+    oneTimeEndTimeMillis: 0,
     nextBoundaryMillis: 0,
     accessibilityConnected: false,
     notificationsEnabled: false,
@@ -366,7 +387,8 @@ class BlockingStatus {
 
   DateTime get endTime => DateTime.fromMillisecondsSinceEpoch(endTimeMillis);
 
-  bool get sessionConfigured => isActive || scheduleEnabled || isPaused;
+  bool get sessionConfigured =>
+      isActive || scheduleEnabled || isPaused || oneTimeActive;
 
   @override
   String toString() =>
