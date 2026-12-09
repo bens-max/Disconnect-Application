@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import '../services/native_service.dart';
 import '../utils/schedule.dart';
@@ -9,21 +10,57 @@ class ScheduleScreen extends StatefulWidget {
   State<ScheduleScreen> createState() => _ScheduleScreenState();
 }
 
-class _ScheduleScreenState extends State<ScheduleScreen> {
+class _ScheduleScreenState extends State<ScheduleScreen>
+    with WidgetsBindingObserver {
   TimeOfDay _from = const TimeOfDay(hour: 9, minute: 0);
   TimeOfDay _to = const TimeOfDay(hour: 17, minute: 0);
   bool _isSaving = false;
+  bool _isPausing = false;
   List<ScheduledWindow> _schedules = [];
   int? _editingIndex;
   Set<int> _days = {1, 2, 3, 4, 5, 6, 7};
   String? _loadError;
   bool _isBlockingNow = false;
+  bool _isPaused = false;
+  int _pauseUsesRemaining = 4;
+  int _pauseUntilMillis = 0;
+  bool _oneTimeActive = false;
+  int _oneTimeEndMillis = 0;
   int _nextBoundaryMillis = 0;
+  Timer? _statusRefreshTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadSchedules();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _loadSchedules();
+  }
+
+  @override
+  void dispose() {
+    _statusRefreshTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Reloads the pause/blocking state when the next boundary is reached, so a
+  /// five-minute pause visibly ends without leaving the screen.
+  void _scheduleStatusRefresh() {
+    _statusRefreshTimer?.cancel();
+    if (_nextBoundaryMillis <= 0) return;
+    final delay = DateTime.fromMillisecondsSinceEpoch(
+      _nextBoundaryMillis,
+    ).difference(DateTime.now());
+    if (delay <= Duration.zero) return;
+    _statusRefreshTimer = Timer(
+      delay + const Duration(seconds: 1),
+      _loadSchedules,
+    );
   }
 
   Future<void> _loadSchedules() async {
@@ -38,9 +75,44 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     setState(() {
       _schedules = status.schedules;
       _isBlockingNow = status.isActive;
+      _isPaused = status.isPaused;
+      _pauseUsesRemaining = status.pauseUsesRemaining;
+      _pauseUntilMillis = status.pauseUntilMillis;
+      _oneTimeActive = status.oneTimeActive;
+      _oneTimeEndMillis = status.oneTimeEndTimeMillis;
       _nextBoundaryMillis = status.nextBoundaryMillis;
       _loadError = null;
     });
+    _scheduleStatusRefresh();
+  }
+
+  Future<void> _pauseForFiveMinutes() async {
+    if (_isPausing) return;
+    setState(() => _isPausing = true);
+    try {
+      final paused = await NativeService.pauseBlocking();
+      if (!paused) {
+        if (mounted) setState(() => _isPausing = false);
+        _showMessage('Could not pause blocking. Try again.');
+        return;
+      }
+      await _loadSchedules();
+      if (!mounted) return;
+      setState(() => _isPausing = false);
+      _showMessage(
+        'Paused for 5 minutes — $_pauseUsesRemaining breaks left today.',
+      );
+    } on NativeServiceException catch (error) {
+      if (!mounted) return;
+      setState(() => _isPausing = false);
+      _showMessage(error.message);
+    }
+  }
+
+  void _showMessage(String message) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   int _minutes(TimeOfDay time) => time.hour * 60 + time.minute;
@@ -103,6 +175,21 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       endMinutes: _minutes(_to),
       days: Set<int>.from(_days),
     );
+    if (status.oneTimeActive && status.oneTimeEndTimeMillis > 0) {
+      final oneTimeEnd = DateTime.fromMillisecondsSinceEpoch(
+        status.oneTimeEndTimeMillis,
+      );
+      final now = DateTime.now();
+      if (oneTimeEnd.isAfter(now) &&
+          replacement.conflictsWithRange(now, oneTimeEnd)) {
+        _showMessage(
+          'This schedule would start before the running one-time session ends '
+          '${_formatBoundary(status.oneTimeEndTimeMillis)}. Choose a schedule '
+          'that starts after it ends.',
+        );
+        return;
+      }
+    }
     for (var index = 0; index < _schedules.length; index++) {
       if (index != editedIndex && replacement.overlaps(_schedules[index])) {
         final conflicting = _schedules[index];
@@ -116,7 +203,6 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
             ),
           ),
         );
-        await _loadSchedules();
         await _loadSchedules();
         return;
       }
@@ -154,6 +240,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
           ),
         ),
       );
+      await _loadSchedules();
     } on NativeServiceException catch (error) {
       if (!mounted) return;
       setState(() => _isSaving = false);
@@ -187,6 +274,26 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                   ),
                 ),
               ),
+            if (_oneTimeActive) ...[
+              Card(
+                child: ListTile(
+                  leading: const Icon(
+                    Icons.timer_outlined,
+                    color: Color(0xFF03DAC6),
+                  ),
+                  title: const Text('One-time session in progress'),
+                  subtitle: Text(
+                    _oneTimeEndMillis > 0
+                        ? 'Schedules must start after '
+                              '${_formatBoundary(_oneTimeEndMillis)}. Your '
+                              'current session keeps blocking until then.'
+                        : 'Schedules must start after the current one-time '
+                              'session ends.',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
             if (_schedules.isNotEmpty && _nextBoundaryMillis > 0) ...[
               Card(
                 child: ListTile(
@@ -202,6 +309,10 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                 ),
               ),
               const SizedBox(height: 12),
+            ],
+            if (_schedules.isNotEmpty || _oneTimeActive) ...[
+              _buildBreaksCard(theme),
+              const SizedBox(height: 16),
             ],
             if (_schedules.isNotEmpty) ...[
               const Text(
@@ -280,6 +391,88 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     );
   }
 
+  Widget _buildBreaksCard(ThemeData theme) {
+    final pausedUntil = _pauseUntilMillis > 0
+        ? DateTime.fromMillisecondsSinceEpoch(_pauseUntilMillis)
+        : null;
+    final canPause = _isBlockingNow && !_isPaused && _pauseUsesRemaining > 0;
+    final subtitle = _isPaused
+        ? (pausedUntil != null
+              ? 'Blocking resumes automatically at '
+                    '${_formatBoundary(_pauseUntilMillis)}. '
+                    '$_pauseUsesRemaining of 4 breaks left today.'
+              : 'Blocking resumes automatically. '
+                    '$_pauseUsesRemaining of 4 breaks left today.')
+        : _isBlockingNow
+        ? '$_pauseUsesRemaining of 4 five-minute breaks left today.'
+        : 'Available while a blocking session is active. '
+              '$_pauseUsesRemaining of 4 five-minute breaks left today.';
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.secondary.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: theme.colorScheme.secondary.withValues(alpha: 0.3),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.pause_circle_outline,
+                color: Color(0xFF03DAC6),
+                size: 28,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _isPaused ? 'Paused for 5 minutes' : 'Five-minute breaks',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      subtitle,
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (_isBlockingNow && !_isPaused) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: _isPausing || !canPause
+                    ? null
+                    : _pauseForFiveMinutes,
+                icon: _isPausing
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.pause_circle_outline),
+                label: Text(
+                  _pauseUsesRemaining > 0
+                      ? 'Pause blocking for 5 minutes'
+                      : 'No five-minute breaks left today',
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildSavedSchedule(ScheduledWindow schedule) {
     final theme = Theme.of(context);
     const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -344,7 +537,9 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     if (!mounted) return;
     if (status == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not read the native session state.')),
+        const SnackBar(
+          content: Text('Could not read the native session state.'),
+        ),
       );
       return;
     }
@@ -355,7 +550,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     setState(() => _isSaving = true);
     try {
       if (schedules.isEmpty) {
-        if (!await NativeService.stopBlocking()) {
+        if (!await NativeService.stopSchedules()) {
           throw const NativeServiceException(
             'SCHEDULE_REMOVE_FAILED',
             'Could not remove the last schedule.',
@@ -379,7 +574,6 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
           _editingIndex = _editingIndex! - 1;
         }
       });
-      await _loadSchedules();
       await _loadSchedules();
     } on NativeServiceException catch (error) {
       if (!mounted) return;
