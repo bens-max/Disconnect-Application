@@ -37,6 +37,9 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 clearState(prefs)
                 return
             }
+            // A one-time session can coexist with schedules. ElapsedRealtime
+            // restarted, so re-anchor its remaining time from the wall clock.
+            BlockingState.reanchorSessionAfterReboot(prefs)
             BoundaryReceiver.reconcile(context)
             return
         }
