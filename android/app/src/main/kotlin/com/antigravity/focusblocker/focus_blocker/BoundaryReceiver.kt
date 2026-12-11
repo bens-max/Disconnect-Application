@@ -58,6 +58,7 @@ class BoundaryReceiver : BroadcastReceiver() {
         ): Boolean {
             BlockingState.migrateLegacySchedules(prefs)
             val nowWall = System.currentTimeMillis()
+            BlockingState.clearExpiredOneShotState(prefs, nowWall)
             val schedulesEnabled = BlockingState.hasSchedules(prefs)
             val blockingEnabled = prefs.getBoolean(
                 BlockingState.PREF_IS_BLOCKING_ACTIVE,
