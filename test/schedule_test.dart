@@ -54,6 +54,110 @@ void main() {
     });
   });
 
+  group('ScheduledWindow conflictsWithRange', () {
+    test('does not conflict when the schedule starts after the range', () {
+      const window = ScheduledWindow(
+        startMinutes: 9 * 60,
+        endMinutes: 17 * 60,
+        days: {DateTime.monday},
+      );
+      final monday = DateTime(2026, 1, 5);
+
+      expect(
+        window.conflictsWithRange(
+          monday.add(const Duration(hours: 7)),
+          monday.add(const Duration(hours: 8)),
+        ),
+        isFalse,
+      );
+    });
+
+    test('conflicts when the range reaches the next block start', () {
+      const window = ScheduledWindow(
+        startMinutes: 9 * 60,
+        endMinutes: 17 * 60,
+        days: {DateTime.monday},
+      );
+      final monday = DateTime(2026, 1, 5);
+
+      expect(
+        window.conflictsWithRange(
+          monday.add(const Duration(hours: 8)),
+          monday.add(const Duration(hours: 9, minutes: 30)),
+        ),
+        isTrue,
+      );
+    });
+
+    test('conflicts when a schedule is already active at range start', () {
+      const window = ScheduledWindow(
+        startMinutes: 9 * 60,
+        endMinutes: 17 * 60,
+        days: {DateTime.monday},
+      );
+      final monday = DateTime(2026, 1, 5);
+
+      expect(
+        window.conflictsWithRange(
+          monday.add(const Duration(hours: 10)),
+          monday.add(const Duration(hours: 12)),
+        ),
+        isTrue,
+      );
+    });
+
+    test('conflicts when an overnight window starts inside the range', () {
+      const window = ScheduledWindow(
+        startMinutes: 22 * 60,
+        endMinutes: 6 * 60,
+        days: {DateTime.monday},
+      );
+      final monday = DateTime(2026, 1, 5);
+
+      expect(
+        window.conflictsWithRange(
+          monday.add(const Duration(hours: 21)),
+          monday.add(const Duration(hours: 23)),
+        ),
+        isTrue,
+      );
+    });
+
+    test('touching the range end is not a conflict', () {
+      const window = ScheduledWindow(
+        startMinutes: 9 * 60,
+        endMinutes: 17 * 60,
+        days: {DateTime.monday},
+      );
+      final monday = DateTime(2026, 1, 5);
+
+      expect(
+        window.conflictsWithRange(
+          monday.add(const Duration(hours: 7)),
+          monday.add(const Duration(hours: 9)),
+        ),
+        isFalse,
+      );
+    });
+
+    test('invalid windows never conflict', () {
+      const invalid = ScheduledWindow(
+        startMinutes: 600,
+        endMinutes: 600,
+        days: {DateTime.monday},
+      );
+      final monday = DateTime(2026, 1, 5);
+
+      expect(
+        invalid.conflictsWithRange(
+          monday,
+          monday.add(const Duration(hours: 2)),
+        ),
+        isFalse,
+      );
+    });
+  });
+
   group('ScheduledWindow overlaps', () {
     test('overnight activity belongs to the selected starting weekday', () {
       const mondayNight = ScheduledWindow(
