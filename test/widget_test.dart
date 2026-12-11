@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import 'package:disconnect/main.dart';
 import 'package:disconnect/screens/active_lock_screen.dart';
+import 'package:disconnect/screens/schedule_screen.dart';
 import 'package:disconnect/screens/timer_screen.dart';
 import 'package:disconnect/services/native_service.dart';
 import 'package:disconnect/services/storage_service.dart';
@@ -95,7 +96,7 @@ void main() {
     },
   );
 
-  testWidgets('active session disables the timer entry controls', (
+  testWidgets('active session disables starting another one-time timer', (
     WidgetTester tester,
   ) async {
     const channel = MethodChannel('com.disconnect/native');
@@ -307,6 +308,138 @@ void main() {
       find.widgetWithText(OutlinedButton, 'No five-minute breaks left today'),
     );
     expect(pauseButton.onPressed, isNull);
+  });
+
+  testWidgets('schedules can be added while a one-time session is running', (
+    WidgetTester tester,
+  ) async {
+    final endTime = DateTime.now()
+        .add(const Duration(hours: 1))
+        .millisecondsSinceEpoch;
+    const channel = MethodChannel('com.disconnect/native');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'getBlockingStatus') {
+            return {
+              'isActive': true,
+              'timeLeftMillis': 3600000,
+              'endTimeMillis': endTime,
+              'oneTimeActive': true,
+              'oneTimeEndTimeMillis': endTime,
+              'blockedApps': <String>['com.example.app'],
+              'wholeDevice': false,
+              'scheduleEnabled': false,
+              'schedules': <Map<String, dynamic>>[],
+              'permittedApps': <String>[],
+              'nativeServiceActive': true,
+              'lastTransitionMillis': 0,
+              'exactAlarmsAllowed': true,
+              'accessibilityConnected': true,
+              'notificationsEnabled': true,
+              'supportsWholeDeviceLock': true,
+            };
+          }
+          return true;
+        });
+
+    await tester.pumpWidget(const MaterialApp(home: TimerScreen()));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining('another one-time session can only start'),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<ElevatedButton>(
+            find.widgetWithText(ElevatedButton, 'Disconnect'),
+          )
+          .onPressed,
+      isNull,
+    );
+
+    await tester.tap(find.text('Schedule'));
+    await tester.pumpAndSettle();
+
+    final scheduleButtonFinder = find.widgetWithText(
+      ElevatedButton,
+      'Set daily timer',
+    );
+    expect(
+      tester.widget<ElevatedButton>(scheduleButtonFinder).onPressed,
+      isNotNull,
+    );
+
+    await tester.ensureVisible(scheduleButtonFinder);
+    await tester.pumpAndSettle();
+    await tester.tap(scheduleButtonFinder);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Schedules'), findsOneWidget);
+    expect(find.text('One-time session in progress'), findsOneWidget);
+  });
+
+  testWidgets('schedule screen offers the daily five-minute breaks', (
+    WidgetTester tester,
+  ) async {
+    var paused = false;
+    const channel = MethodChannel('com.disconnect/native');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'getBlockingStatus') {
+            return {
+              'isActive': !paused,
+              'timeLeftMillis': 3600000,
+              'endTimeMillis': DateTime.now()
+                  .add(const Duration(hours: 1))
+                  .millisecondsSinceEpoch,
+              'blockedApps': <String>['com.example.app'],
+              'wholeDevice': false,
+              'scheduleEnabled': true,
+              'isPaused': paused,
+              'pauseUsesRemaining': paused ? 3 : 4,
+              'pauseUntilMillis': paused
+                  ? DateTime.now()
+                        .add(const Duration(minutes: 5))
+                        .millisecondsSinceEpoch
+                  : 0,
+              'schedules': [
+                {
+                  'startMinutes': 0,
+                  'endMinutes': 1439,
+                  'days': [1, 2, 3, 4, 5, 6, 7],
+                },
+              ],
+              'permittedApps': <String>[],
+              'nativeServiceActive': true,
+              'lastTransitionMillis': 0,
+              'exactAlarmsAllowed': true,
+              'accessibilityConnected': true,
+              'notificationsEnabled': true,
+              'supportsWholeDeviceLock': true,
+            };
+          }
+          if (call.method == 'pauseBlocking') {
+            paused = true;
+            return true;
+          }
+          return true;
+        });
+
+    await tester.pumpWidget(const MaterialApp(home: ScheduleScreen()));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Five-minute breaks'), findsOneWidget);
+    expect(find.text('4 of 4 five-minute breaks left today.'), findsOneWidget);
+
+    await tester.tap(find.text('Pause blocking for 5 minutes'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Paused for 5 minutes'), findsOneWidget);
+    expect(
+      find.text('Paused for 5 minutes — 3 breaks left today.'),
+      findsOneWidget,
+    );
   });
 
   test('app picker preferences round trip', () async {
