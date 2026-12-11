@@ -225,10 +225,14 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
 
         // A relock requested by ScreenOnReceiver / the Flutter lock button.
+        // Whole-device locking only belongs to a one-time session; a stale
+        // request must not lock the device during a schedule-only window.
         if (deviceLockRequested) {
             clearDeviceLockRequest()
-            lockScreen()
-            return
+            if (isOneShotActiveNow()) {
+                lockScreen()
+                return
+            }
         }
 
         val eventPackage = event.packageName?.toString() ?: return
@@ -241,9 +245,12 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
         lastPackageAt = now
 
         if (eventPackage == packageName || eventPackage in allowedPackages) return
-        if (!isSessionActiveNow()) return
+        if (isPausedNow()) return
 
-        if (wholeDeviceMode) {
+        val oneShotActive = isOneShotActiveNow()
+        if (!oneShotActive && !isScheduleActiveNow()) return
+
+        if (wholeDeviceMode && oneShotActive) {
             lockScreen()
         } else if (blockedApps.contains(eventPackage)) {
             performGlobalAction(GLOBAL_ACTION_HOME)
@@ -277,28 +284,29 @@ class FocusBlockerAccessibilityService : AccessibilityService() {
             .getLong(BlockingState.PREF_PAUSE_UNTIL_ELAPSED, 0L)
     }
 
-    private fun isSessionActiveNow(): Boolean {
-        if (BlockingState.pauseRemainingMillis(
-                pauseUntilWall = pauseUntilWall,
-                pauseUntilElapsed = pauseUntilElapsed,
-            ) > 0L
-        ) {
-            return false
-        }
-        if (scheduledWindows.isNotEmpty()) {
-            scheduleCalendar.timeInMillis = System.currentTimeMillis()
-            return BlockingState.isWithinSchedules(
-                scheduledWindows,
-                BlockingState.dartWeekday(scheduleCalendar.get(Calendar.DAY_OF_WEEK)),
-                scheduleCalendar.get(Calendar.HOUR_OF_DAY) * 60 +
-                    scheduleCalendar.get(Calendar.MINUTE),
-            )
-        }
+    private fun isPausedNow(): Boolean =
+        BlockingState.pauseRemainingMillis(
+            pauseUntilWall = pauseUntilWall,
+            pauseUntilElapsed = pauseUntilElapsed,
+        ) > 0L
+
+    private fun isOneShotActiveNow(): Boolean {
         if (!isBlockingActive) return false
         if (blockEndElapsed > 0L) {
             return SystemClock.elapsedRealtime() < blockEndElapsed
         }
         return System.currentTimeMillis() < blockEndWall
+    }
+
+    private fun isScheduleActiveNow(): Boolean {
+        if (scheduledWindows.isEmpty()) return false
+        scheduleCalendar.timeInMillis = System.currentTimeMillis()
+        return BlockingState.isWithinSchedules(
+            scheduledWindows,
+            BlockingState.dartWeekday(scheduleCalendar.get(Calendar.DAY_OF_WEEK)),
+            scheduleCalendar.get(Calendar.HOUR_OF_DAY) * 60 +
+                scheduleCalendar.get(Calendar.MINUTE),
+        )
     }
 
     private fun lockScreen() {
